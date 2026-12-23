@@ -23,10 +23,11 @@ jobs:
           # with R release, so the CRAN-style oldrel-1/devel legs cannot install
           # binary deps (hour-long source builds that never finish cleanly).
           # Bioconductor's own devel builders cover the Bioc-devel combination.
-          # The Linux leg is pinned rather than left on ubuntu-latest, which
-          # GitHub migrated to Ubuntu 26.04 in December 2026: 24.04 is what
-          # Bioconductor's own Linux builder (nebbiolo2) runs for this release,
-          # so a result here means the same thing as a result there.
+          # The Linux leg names its Ubuntu release rather than following
+          # ubuntu-latest, which GitHub migrated to 26.04 in December 2026:
+          # 24.04 is what Bioconductor's own Linux builder (nebbiolo2) runs for
+          # this release, so a result here means the same thing as a result
+          # there, and the runner no longer moves underneath the workflow.
           - {os: macos-latest,   r: 'release'}
           - {os: windows-latest, r: 'release'}
           - {os: ubuntu-24.04,   r: 'release'}
@@ -47,6 +48,26 @@ jobs:
           use-public-rspm: true
 
       - uses: quarto-dev/quarto-actions/setup@v2
+
+      # A fresh runner carries no BiocManager, so pak falls back to the
+      # R-to-Bioconductor map it bundles, which lagged a release and resolved
+      # Bioconductor 3.23. That release's BiocParallel 1.46.0 does not compile
+      # against CRAN's current Boost headers, BH 1.93.0-1: the boost_patch_1_87
+      # it bundles no longer matches them and ipcmutex.cpp fails to build. Only
+      # the Linux leg saw this, because Bioconductor publishes no Linux
+      # binaries, so BiocParallel is built from source there and installed
+      # ready-built everywhere else. Installing the current BiocManager and
+      # exporting the Bioconductor version it pairs with this R keeps every leg
+      # on the release Bioconductor itself builds against, and needs no edit at
+      # the next Bioconductor release.
+      - name: Pair Bioconductor with the installed R version
+        run: |
+          install.packages("BiocManager")
+          cat(
+            sprintf("R_BIOC_VERSION=%s\n", as.character(BiocManager::version())),
+            file = Sys.getenv("GITHUB_ENV"), append = TRUE
+          )
+        shell: Rscript {0}
 
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:

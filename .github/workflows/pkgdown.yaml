@@ -35,6 +35,19 @@ jobs:
 
       - uses: quarto-dev/quarto-actions/setup@v2
 
+      # See the same step in R-CMD-check.yaml: without this, pak resolves an
+      # outdated Bioconductor release whose BiocParallel does not compile
+      # against CRAN's current Boost headers, which fails this workflow before
+      # the site is built.
+      - name: Pair Bioconductor with the installed R version
+        run: |
+          install.packages("BiocManager")
+          cat(
+            sprintf("R_BIOC_VERSION=%s\n", as.character(BiocManager::version())),
+            file = Sys.getenv("GITHUB_ENV"), append = TRUE
+          )
+        shell: Rscript {0}
+
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
           extra-packages: any::pkgdown, local::.
