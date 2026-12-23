@@ -23,9 +23,13 @@ jobs:
           # with R release, so the CRAN-style oldrel-1/devel legs cannot install
           # binary deps (hour-long source builds that never finish cleanly).
           # Bioconductor's own devel builders cover the Bioc-devel combination.
+          # The Linux leg is pinned rather than left on ubuntu-latest, which
+          # GitHub migrated to Ubuntu 26.04 in December 2026: 24.04 is what
+          # Bioconductor's own Linux builder (nebbiolo2) runs for this release,
+          # so a result here means the same thing as a result there.
           - {os: macos-latest,   r: 'release'}
           - {os: windows-latest, r: 'release'}
-          - {os: ubuntu-latest,  r: 'release'}
+          - {os: ubuntu-24.04,   r: 'release'}
 
     env:
       GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}

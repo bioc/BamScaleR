@@ -14,7 +14,9 @@ permissions: read-all
 
 jobs:
   pkgdown:
-    runs-on: ubuntu-latest
+    # Pinned to the same Ubuntu release as the R-CMD-check Linux leg, and as
+    # Bioconductor's Linux builder, rather than following ubuntu-latest.
+    runs-on: ubuntu-24.04
     # Only restrict concurrency for non-PR jobs
     concurrency:
       group: pkgdown-${{ github.event_name != 'pull_request' || github.run_id }}
