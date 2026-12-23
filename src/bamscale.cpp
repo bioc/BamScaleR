@@ -4,8 +4,9 @@ using namespace Rcpp;
 // Required to print ompBAM logging to the R console.
 #define cout Rcpp::Rcout
 
-// ompBAM, with corrected definitions for two functions of it that return wrong
-// results; ompbam_patch.hpp includes <ompBAM.hpp> and documents both defects.
+// ompBAM, with corrected definitions for the functions of it that return wrong
+// results or end the session; ompbam_patch.hpp includes <ompBAM.hpp> and
+// documents every defect it works around.
 #include "ompbam_patch.hpp"
 
 #include <algorithm>
@@ -184,6 +185,166 @@ struct BsCigar;
 static inline BsCigar bs_cigar(pbam1_t& read);
 static bool bs_cigar_came_from_cg(pbam1_t& read);
 
+// BAMSCALER FIX for an ompBAM 1.16.0 defect: pbam1_t::tagVal_c() declares the
+// tag's byte offset within the record as `int8_t tag_pos`, where every other
+// accessor of the same file declares it `uint32_t`. An offset of 128 or more
+// therefore wraps negative and the value is read from up to 128 bytes before
+// the tag, returning an arbitrary byte of the record. That offset is reached
+// by any record longer than about 54 bases, so every `c`-typed tag of an
+// ordinary sequencing run is affected -- bowtie2 writes its alignment scores
+// AS and XS as `c` whenever they fit in a signed byte, which for a negative
+// score is most of the time.
+//
+// p_tagVal() computes the same address with the correct width and has a 'c'
+// branch, so reading the byte through it needs no patched copy of the file:
+// one line of our own replaces the two call sites. If upstream ever drops the
+// 'c' branch from p_tagVal() this returns NULL and the read below would fault,
+// so the assertion is kept explicit rather than implied.
+static inline int8_t bs_tag_val_c(pbam1_t& read, const std::string& tag) {
+  const char* p = read.p_tagVal(tag);
+  if (p == NULL) return 0;  // as tagVal_c() reports a tag it cannot read
+  int8_t v;
+  std::memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+// Open a BAM and read its header, reporting a failure the way R expects.
+//
+// ompBAM writes the reason an open or a header read failed to the console (its
+// `cout` is Rcpp::Rcout, see the top of this file). That reaches the user as
+// bare output, which no handler around the calling code can catch and which
+// prints even when the caller goes on to handle the error, while the condition
+// R does raise says only that something failed and does not name the file. The
+// stream is redirected for the duration of the call so that the reason travels
+// in the R condition instead, with the file named.
+//
+// Returns the number of reference sequences, which is zero for an unaligned
+// BAM. Callers must accept zero; only a negative return is a failure, and this
+// function has raised an R error by then.
+static int bs_open_bam(pbam_in& inbam,
+                       const std::string& bam_file,
+                       const int threads,
+                       std::vector<std::string>& chr_names,
+                       std::vector<uint32_t>& chr_lens) {
+  std::ostringstream captured;
+  std::streambuf* const previous = Rcpp::Rcout.rdbuf(captured.rdbuf());
+  bs_ompbam_clear_missing_eof();
+  int open_rc;
+  try {
+    open_rc = inbam.openFile(bam_file, threads);
+  } catch (...) {
+    Rcpp::Rcout.rdbuf(previous);
+    throw;
+  }
+  const int chrom_count =
+    (open_rc == 0) ? inbam.obtainChrs(chr_names, chr_lens) : -1;
+  const bool missing_eof = bs_ompbam_missing_eof();
+  Rcpp::Rcout.rdbuf(previous);
+
+  if (open_rc != 0 || chrom_count < 0) {
+    std::string reason = captured.str();
+    while (!reason.empty() &&
+           (reason[reason.size() - 1] == '\n' ||
+            reason[reason.size() - 1] == '\r')) {
+      reason.erase(reason.size() - 1);
+    }
+    if (reason.empty()) {
+      reason = (open_rc != 0) ? "the file could not be opened"
+                              : "the header could not be read";
+    }
+    stop("Failed to read '%s': %s", bam_file, reason);
+  }
+
+  if (missing_eof) {
+    // As Rsamtools does for the same file: read it, and say so.
+    Rf_warning(
+      "'%s' has no BGZF end-of-file block, so it may be truncated; "
+      "reading it anyway, as samtools and Rsamtools::scanBam() do",
+      bam_file.c_str()
+    );
+  }
+
+  // The header's own consistency, checked once here so that every entry point
+  // gets the same answer. Both of these are out of spec, and both reached the
+  // caller as fact: a duplicated name became a factor with a repeated level
+  // (which validObject() rejects) and an RleList with two elements of the same
+  // name, and a length above the signed range became a negative seqlength.
+  // samtools and the standard readers refuse such a file.
+  std::unordered_set<std::string> seen;
+  seen.reserve(static_cast<size_t>(chrom_count) * 2U + 1U);
+  for (int c = 0; c < chrom_count; ++c) {
+    const std::string& nm = chr_names[static_cast<size_t>(c)];
+    if (!seen.insert(nm).second) {
+      stop("'%s' has a corrupt header: reference name '%s' appears more than "
+           "once, and SAM requires @SQ SN to be unique", bam_file, nm);
+    }
+    // SAM v1 bounds @SQ LN to [1, 2^31-1]; R has no wider integer for it.
+    if (chr_lens[static_cast<size_t>(c)] > static_cast<uint32_t>(INT_MAX)) {
+      stop("'%s' has a corrupt header: reference '%s' declares a length of "
+           "%s, above the %d that SAM allows",
+           bam_file, nm,
+           std::to_string(
+             static_cast<unsigned long>(chr_lens[static_cast<size_t>(c)])),
+           INT_MAX);
+    }
+  }
+  return chrom_count;
+}
+
+// Why a record cannot be trusted, or 0 when it can. ompBAM's own validate()
+// checks the record's block size and the arithmetic of its tag region, which
+// leaves two ways for a corrupt record to be parsed as if it were real.
+enum BsRecordFault {
+  BS_FAULT_NONE = 0,
+  BS_FAULT_REF_ID = 1,   // names a reference the header does not have
+  BS_FAULT_NAME_LEN = 2  // read name length of zero
+};
+
+static inline int bs_record_fault(pbam1_t& read, const int chrom_count) {
+  // A read name is stored with its terminating NUL, so its length is at least
+  // one. At zero, every field after the name is read one byte early: the probe
+  // suite saw a CIGAR of "167773878?" and a GAlignments whose end preceded its
+  // start, with njunc -1, which GAlignments' own validity method accepts.
+  if (read.l_read_name() == 0) return BS_FAULT_NAME_LEN;
+  // A reference id at or above the header's count is a reference that is not
+  // in the file. It was treated as mapped, so rname and pos came back NA while
+  // strand, mapq, qwidth and cigar kept real values -- a half-NA row that
+  // scanBam() never produces, and which the GAlignments path dropped instead,
+  // so the two disagreed on how many records the file holds.
+  const int32_t ref_id = read.refID();
+  if (ref_id >= chrom_count) return BS_FAULT_REF_ID;
+  return BS_FAULT_NONE;
+}
+
+// True once any thread has found a corrupt record. The read loops test this
+// before asking ompBAM for the next batch: a thread that found a fault stopped
+// consuming its reads, and ompBAM refuses to refill a buffer that still holds
+// some ("Thread 0 has reads remaining"), which would turn a precise complaint
+// about the record into a generic decompression failure.
+static inline bool bs_any_record_fault(const std::vector<int>& faults) {
+  for (size_t i = 0; i < faults.size(); ++i) {
+    if (faults[i] != BS_FAULT_NONE) return true;
+  }
+  return false;
+}
+
+// Raise the R error for whatever the threads found. Called after the parallel
+// region, never inside one.
+static void bs_stop_on_record_fault(const std::vector<int>& faults,
+                                    const std::string& bam_file) {
+  for (size_t i = 0; i < faults.size(); ++i) {
+    if (faults[i] == BS_FAULT_NAME_LEN) {
+      stop("'%s' has a corrupt record: its read name is of length zero, so "
+           "every field after the name would be read from the wrong offset",
+           bam_file);
+    }
+    if (faults[i] == BS_FAULT_REF_ID) {
+      stop("'%s' has a corrupt record: it names a reference sequence that is "
+           "not in the header", bam_file);
+    }
+  }
+}
+
 std::string extract_tag_as_string(pbam1_t& read, const std::string& tag) {
   // htslib moves a long CIGAR out of the CG tag into the CIGAR field and then
   // deletes the tag, so Rsamtools::scanBam() reports no CG value for such a
@@ -200,7 +361,8 @@ std::string extract_tag_as_string(pbam1_t& read, const std::string& tag) {
       return std::string(1, v);
     }
     case 'c':
-      return std::to_string(static_cast<int>(read.tagVal_c(tag)));
+      // BAMSCALER FIX, as bs_tag_val_c() above: not read.tagVal_c().
+      return std::to_string(static_cast<int>(bs_tag_val_c(read, tag)));
     case 'C':
       return std::to_string(static_cast<unsigned int>(read.tagVal_C(tag)));
     case 's':
@@ -640,7 +802,8 @@ TagValue probe_tag(pbam1_t& read, const std::string& tag) {
 
   const char type = read.Tag_Type(tag);
   switch (type) {
-    case 'c': tv.kind = 1; tv.num = static_cast<double>(static_cast<int>(read.tagVal_c(tag))); break;
+    // BAMSCALER FIX, as bs_tag_val_c() above: not read.tagVal_c().
+    case 'c': tv.kind = 1; tv.num = static_cast<double>(static_cast<int>(bs_tag_val_c(read, tag))); break;
     case 'C': tv.kind = 1; tv.num = static_cast<double>(static_cast<unsigned int>(read.tagVal_C(tag))); break;
     case 's': tv.kind = 1; tv.num = static_cast<double>(static_cast<int>(read.tagVal_s(tag))); break;
     case 'S': tv.kind = 1; tv.num = static_cast<double>(static_cast<unsigned int>(read.tagVal_S(tag))); break;
@@ -662,8 +825,16 @@ TagValue probe_tag(pbam1_t& read, const std::string& tag) {
     case 'Z':
     case 'H':
     case 'B':
-      tv.kind = 2;
       tv.str = extract_tag_as_string(read, tag);
+      // extract_tag_as_string() returns the absent-value sentinel for a tag it
+      // reports as having no value -- the CG tag of a record whose long CIGAR
+      // htslib would have moved into the CIGAR field, which scanBam() reports
+      // no value for. Such a record has no value of this tag, so report it as
+      // absent rather than as a string that happens to decode to NA: a column
+      // that is absent for every record then comes back as the logical NA
+      // column TagColumn::finalize() gives, which is what the reference
+      // readers return.
+      tv.kind = (tv.str == TAG_NA_SENTINEL) ? 0 : 2;
       break;
     default:
       tv.kind = 0;  // tag absent / unknown type -> NA
@@ -793,10 +964,13 @@ struct TagColumn {
     if (kind == TAG_INT || kind == TAG_DBL) {
       return NumericVector(num.begin(), num.end());
     }
-    // TAG_EMPTY: tag never present -> all-NA character column (prior behaviour).
-    CharacterVector v(static_cast<R_xlen_t>(n));
-    for (R_xlen_t i = 0; i < static_cast<R_xlen_t>(n); ++i) v[i] = NA_STRING;
-    return v;
+    // TAG_EMPTY: no record of the file carried this tag, so the tag has no
+    // type here and the column is logical NA -- what
+    // GenomicAlignments::readGAlignments() returns for the same request. A
+    // character column of NAs, as this returned before, instead says the tag
+    // was found and held text, and makes the column's type depend on which
+    // file was read.
+    return LogicalVector(static_cast<R_xlen_t>(n), NA_LOGICAL);
   }
 };
 
@@ -1131,8 +1305,15 @@ bool match_interval(
 
 // [[Rcpp::export]]
 CharacterVector decode_compact_seq_cpp(const List& seq_raw, const IntegerVector& qwidth) {
+  // htslib's seq_nt16_str, except that code 0 decodes to '-' and not to '='.
+  // Code 0 is SAM's "same as the reference" base, which is legal in SEQ. The
+  // compatible path hands the packed bytes to Biostrings, whose DNA alphabet
+  // has no '=' and which therefore reports that base as '-'; scanBam() does
+  // the same, since it builds a DNAStringSet too. Decoding it as '=' here made
+  // the two seqqual modes of this one reader disagree on a base letter, which
+  // is the one thing a compact round-trip must never do.
   static const char nt16_map[16] = {
-    '=', 'A', 'C', 'M',
+    '-', 'A', 'C', 'M',
     'G', 'R', 'S', 'V',
     'T', 'W', 'Y', 'H',
     'K', 'D', 'B', 'N'
@@ -1150,35 +1331,52 @@ CharacterVector decode_compact_seq_cpp(const List& seq_raw, const IntegerVector&
     const int width = qwidth[i];
 
     if (width == NA_INTEGER) {
-      SET_STRING_ELT(out, i, NA_STRING);
-      continue;
+      // Never silently decode to NA: the width is the only thing that makes
+      // the packed bytes readable, so a missing one is a programming error,
+      // not a missing sequence. bam_read() supplies it in `seq_width`.
+      UNPROTECT(1);
+      stop("Compact `seq` cannot be decoded: the width is NA. "
+           "Use the `seq_width` column that bam_read() returns alongside "
+           "`seq`; `qwidth` is NA for an unmapped record.");
     }
     if (width < 0) {
       UNPROTECT(1);
       stop("`qwidth` must be non-negative");
     }
-    if (width == 0) {
-      SET_STRING_ELT(out, i, empty);
-      continue;
-    }
-
+    // The type is checked before the zero-width shortcut: taking the shortcut
+    // first meant a non-raw element was diagnosed only when its width happened
+    // to be non-zero, so decode_compact_seq(list("x", "y"), c(0L, 4L))
+    // reported the second element and silently accepted the first.
     SEXP elt = seq_raw[i];
     if (TYPEOF(elt) != RAWSXP) {
       UNPROTECT(1);
       stop("Compact `seq` must be a list of raw vectors");
     }
 
+    if (width == 0) {
+      SET_STRING_ELT(out, i, empty);
+      continue;
+    }
+
     RawVector src(elt);
-    const int needed = (width + 1) / 2;
-    if (src.size() < needed) {
+    // int64_t, because (width + 1) at width == INT_MAX overflows a signed int.
+    // That is undefined behaviour, and in practice it made `needed` negative,
+    // so the guard below passed, a 2 GB string was allocated, the decode loop
+    // ran zero times and Rf_mkCharLen() then failed with an empty message
+    // after about a minute. Every neighbouring width errored at once.
+    const int64_t needed = (static_cast<int64_t>(width) + 1) / 2;
+    // Exactly ceil(width / 2) bytes, which is what bam_read() always stores: a
+    // longer entry means `seq` and `seq_width` were paired up wrongly by the
+    // caller, and decoding it returned a silently truncated read.
+    if (static_cast<int64_t>(src.size()) != needed) {
       UNPROTECT(1);
-      stop("Compact `seq` entry is shorter than required by `qwidth`");
+      stop("Compact `seq` entry does not hold exactly the bytes `qwidth` requires");
     }
 
     std::string decoded;
     decoded.resize(static_cast<size_t>(width));
     int j = 0;
-    for (int k = 0; k < needed && j < width; ++k) {
+    for (int64_t k = 0; k < needed && j < width; ++k) {
       const uint8_t byte = src[static_cast<R_xlen_t>(k)];
       decoded[static_cast<size_t>(j++)] = nt16_map[(byte >> 4) & 0x0F];
       if (j < width) {
@@ -1295,16 +1493,11 @@ List read_bam_cpp(
   const bool need_interval_match = which_seqnames.size() > 0;
 
   pbam_in inbam;
-  if (inbam.openFile(bam_file, threads) != 0) {
-    stop("Failed to open BAM file");
-  }
-
   std::vector<std::string> chr_names;
   std::vector<uint32_t> chr_lens;
-  const int chrom_count = inbam.obtainChrs(chr_names, chr_lens);
-  if (chrom_count <= 0) {
-    stop("Failed to read BAM header");
-  }
+  const int chrom_count =
+    bs_open_bam(inbam, bam_file, threads, chr_names, chr_lens);
+  std::vector<int> record_faults(threads, 0);
   if (need_interval_match) check_which_seqnames(which_seqnames, chr_names);
 
   PackedStringColumn qname_out;
@@ -1397,6 +1590,7 @@ List read_bam_cpp(
   };
 
   while (true) {
+    if (bs_any_record_fault(record_faults)) break;   // reported after the loop
     const int state = inbam.fillReads();
     if (state == 1) break;
     if (state == -1 || inbam.GetErrorState() == -1) {
@@ -1442,6 +1636,12 @@ List read_bam_cpp(
       while (true) {
         pbam1_t read(inbam.supplyRead(tid));
         if (!read.validate()) break;
+        // A record ompBAM accepts but that cannot be parsed; see
+        // bs_record_fault(). Reported after the parallel region.
+        {
+          const int fault = bs_record_fault(read, chrom_count);
+          if (fault != BS_FAULT_NONE) { record_faults[tid] = fault; break; }
+        }
 
         const uint32_t flag = read.flag();
         if ((flag & flag_set) != flag_set) continue;
@@ -1460,7 +1660,7 @@ List read_bam_cpp(
         int this_pos = NA_INTEGER;
         int64_t this_pos64 = 0;
         int this_ref_id = -1;
-        if (!unmapped && ref_id >= 0 && ref_id < chrom_count && (need_rname || need_pos || need_interval_match)) {
+        if (!unmapped && ref_id >= 0 && ref_id < chrom_count && (need_rname || need_pos)) {
           this_ref_id = static_cast<int>(ref_id);
           this_pos64 = static_cast<int64_t>(read.pos()) + 1;
           this_pos = this_pos64 > INT_MAX ? NA_INTEGER : static_cast<int>(this_pos64);
@@ -1468,10 +1668,22 @@ List read_bam_cpp(
 
         std::string this_which_label("*");
         if (need_interval_match) {
-          if (this_ref_id < 0) continue;
-          const std::string& this_rname_ref = chr_names[static_cast<size_t>(this_ref_id)];
-          const int64_t this_end64 = this_pos64 + overlap_span(read) - 1;
-          if (!match_interval(intervals, this_rname_ref, this_pos64, this_end64, this_which_label)) {
+          // A `which` range selects on the position the record stores, not on
+          // the position reported. An unmapped record whose mate is mapped
+          // carries its mate's reference and coordinate (SAM v1 section 1.4,
+          // and what samtools writes), so the index returns it for a range
+          // over that coordinate and `samtools view` and scanBam() both report
+          // it; dropping it here lost 17 of the 727 records that
+          // `samtools view -c ex1.bam seq1:1-800` counts. The fields reported
+          // for such a record are unchanged -- pos and cigar stay NA, as
+          // scanBam() has them -- so only whether it is returned is at stake.
+          // overlap_span() gives one base for a record with no CIGAR, which is
+          // htslib's bam_endpos() for the same record.
+          if (ref_id < 0 || ref_id >= chrom_count) continue;
+          const int64_t match_pos64 = static_cast<int64_t>(read.pos()) + 1;
+          const std::string& this_rname_ref = chr_names[static_cast<size_t>(ref_id)];
+          const int64_t this_end64 = match_pos64 + overlap_span(read) - 1;
+          if (!match_interval(intervals, this_rname_ref, match_pos64, this_end64, this_which_label)) {
             continue;
           }
         }
@@ -1742,6 +1954,7 @@ List read_bam_cpp(
   }
 
   inbam.closeFile();
+  bs_stop_on_record_fault(record_faults, bam_file);
 
   const int n = static_cast<int>(n_records_total);
   List out;
@@ -1763,12 +1976,12 @@ List read_bam_cpp(
 
   if (need_seq) {
     if (need_seq_compact) {
-      // Carry the stored read length with the bytes, as an attribute rather
-      // than a column, so the output's columns are the requested fields only.
-      SEXP seq_list = PROTECT(raw_list_from_bytes(seq_raw_out));
-      Rf_setAttrib(seq_list, Rf_install("stored_width"), wrap(seq_width_out));
-      out["seq"] = seq_list;
-      UNPROTECT(1);
+      // The stored read length travels as its own column, not as an attribute
+      // of `seq`: every operation that subsets or binds a frame carries a
+      // column along with the rows, whereas `[` drops attributes, which would
+      // leave the bytes without the width needed to decode them.
+      out["seq"] = raw_list_from_bytes(seq_raw_out);
+      out["seq_width"] = wrap(seq_width_out);
     } else {
       out["seq"] = xstringset_from_packed(seq_out, "DNAStringSet", "DNAString");
     }
@@ -1852,15 +2065,11 @@ List galignments_cpp(
   const bool need_isize = (mask & (1 << 10)) != 0;
 
   pbam_in inbam;
-  if (inbam.openFile(bam_file, threads) != 0) {
-    stop("Failed to open BAM file");
-  }
   std::vector<std::string> chr_names;
   std::vector<uint32_t> chr_lens;
-  const int chrom_count = inbam.obtainChrs(chr_names, chr_lens);
-  if (chrom_count <= 0) {
-    stop("Failed to read BAM header");
-  }
+  const int chrom_count =
+    bs_open_bam(inbam, bam_file, threads, chr_names, chr_lens);
+  std::vector<int> record_faults(threads, 0);
 
   std::vector<int> pos_out;
   PackedStringColumn cigar_out;
@@ -1893,6 +2102,7 @@ List galignments_cpp(
 
   while (true) {
     const prof_clk::time_point p0 = prof_clk::now();
+    if (bs_any_record_fault(record_faults)) break;   // reported after the loop
     const int state = inbam.fillReads();
     if (state == 1) break;
     if (state == -1 || inbam.GetErrorState() == -1) {
@@ -1936,6 +2146,12 @@ List galignments_cpp(
       while (true) {
         pbam1_t read(inbam.supplyRead(tid));
         if (!read.validate()) break;
+        // A record ompBAM accepts but that cannot be parsed; see
+        // bs_record_fault(). Reported after the parallel region.
+        {
+          const int fault = bs_record_fault(read, chrom_count);
+          if (fault != BS_FAULT_NONE) { record_faults[tid] = fault; break; }
+        }
 
         const uint32_t flag = read.flag();
         if ((flag & flag_set) != flag_set) continue;
@@ -2086,6 +2302,7 @@ List galignments_cpp(
   }
 
   inbam.closeFile();
+  bs_stop_on_record_fault(record_faults, bam_file);
 
   typedef std::chrono::steady_clock ga_clk;
   const bool ga_profile = (std::getenv("BAMSCALE_GA_PROFILE") != NULL);
@@ -2163,16 +2380,11 @@ DataFrame count_bam_cpp(
   );
 
   pbam_in inbam;
-  if (inbam.openFile(bam_file, threads) != 0) {
-    stop("Failed to open BAM file");
-  }
-
   std::vector<std::string> chr_names;
   std::vector<uint32_t> chr_lens;
-  const int chrom_count = inbam.obtainChrs(chr_names, chr_lens);
-  if (chrom_count <= 0) {
-    stop("Failed to read BAM header");
-  }
+  const int chrom_count =
+    bs_open_bam(inbam, bam_file, threads, chr_names, chr_lens);
+  std::vector<int> record_faults(threads, 0);
   const bool has_which = which_seqnames.size() > 0;
   if (has_which) check_which_seqnames(which_seqnames, chr_names);
 
@@ -2185,6 +2397,7 @@ DataFrame count_bam_cpp(
   std::vector<unsigned long long> local_unmapped(threads, 0ULL);
 
   while (true) {
+    if (bs_any_record_fault(record_faults)) break;   // reported after the loop
     const int state = inbam.fillReads();
     if (state == 1) break;
     if (state == -1 || inbam.GetErrorState() == -1) {
@@ -2204,6 +2417,12 @@ DataFrame count_bam_cpp(
       while (true) {
         pbam1_t read(inbam.supplyRead(tid));
         if (!read.validate()) break;
+        // A record ompBAM accepts but that cannot be parsed; see
+        // bs_record_fault(). Reported after the parallel region.
+        {
+          const int fault = bs_record_fault(read, chrom_count);
+          if (fault != BS_FAULT_NONE) { record_faults[tid] = fault; break; }
+        }
 
         const uint32_t flag = read.flag();
         if ((flag & flag_set) != flag_set) continue;
@@ -2216,7 +2435,10 @@ DataFrame count_bam_cpp(
         const bool unmapped = (ref_id < 0) || ((flag & 0x4U) != 0U);
 
         if (has_which) {
-          if (unmapped || ref_id < 0 || ref_id >= chrom_count) continue;
+          // As in read_bam_cpp: a range selects on the position the record
+          // stores, so an unmapped record placed beside its mapped mate is in
+          // range, which is how samtools and Rsamtools::countBam() count it.
+          if (ref_id < 0 || ref_id >= chrom_count) continue;
           const std::string& seq = chr_names[static_cast<size_t>(ref_id)];
           const int64_t start1 = static_cast<int64_t>(read.pos()) + 1;
           const int64_t end1 = start1 + overlap_span(read) - 1;
@@ -2244,6 +2466,7 @@ DataFrame count_bam_cpp(
   }
 
   inbam.closeFile();
+  bs_stop_on_record_fault(record_faults, bam_file);
 
   std::vector<std::string> seqname(chr_names.begin(), chr_names.end());
   std::vector<int> seqlength;
@@ -2293,14 +2516,11 @@ DataFrame fragment_sizes_cpp(
   const size_t dense_n = static_cast<size_t>(cap) + 1;
 
   pbam_in inbam;
-  if (inbam.openFile(bam_file, threads) != 0) {
-    stop("Failed to open BAM file");
-  }
   std::vector<std::string> chr_names;
   std::vector<uint32_t> chr_lens;
-  if (inbam.obtainChrs(chr_names, chr_lens) <= 0) {
-    stop("Failed to read BAM header");
-  }
+  const int chrom_count =
+    bs_open_bam(inbam, bam_file, threads, chr_names, chr_lens);
+  std::vector<int> record_faults(threads, 0);
 
   // Per-thread accumulators: a dense histogram for [0, cap] (fast direct index)
   // plus an overflow map for the rare abs(TLEN) > cap. No two threads share a slot.
@@ -2308,6 +2528,7 @@ DataFrame fragment_sizes_cpp(
   std::vector<std::unordered_map<long, uint64_t> > overflow(threads);
 
   while (true) {
+    if (bs_any_record_fault(record_faults)) break;   // reported after the loop
     const int state = inbam.fillReads();
     if (state == 1) break;
     if (state == -1 || inbam.GetErrorState() == -1) {
@@ -2323,6 +2544,12 @@ DataFrame fragment_sizes_cpp(
       while (true) {
         pbam1_t read(inbam.supplyRead(tid));
         if (!read.validate()) break;
+        // A record ompBAM accepts but that cannot be parsed; see
+        // bs_record_fault(). Reported after the parallel region.
+        {
+          const int fault = bs_record_fault(read, chrom_count);
+          if (fault != BS_FAULT_NONE) { record_faults[tid] = fault; break; }
+        }
 
         const uint32_t flag = read.flag();
         if ((flag & flag_set) != flag_set) continue;
@@ -2349,6 +2576,7 @@ DataFrame fragment_sizes_cpp(
   }
 
   inbam.closeFile();
+  bs_stop_on_record_fault(record_faults, bam_file);
 
   // Merge per-thread histograms.
   std::vector<uint64_t> total_dense(dense_n, 0ULL);
@@ -2411,19 +2639,17 @@ DataFrame mapq_dist_cpp(
   const size_t NBIN = 256;  // MAPQ is an 8-bit field (0-255)
 
   pbam_in inbam;
-  if (inbam.openFile(bam_file, threads) != 0) {
-    stop("Failed to open BAM file");
-  }
   std::vector<std::string> chr_names;
   std::vector<uint32_t> chr_lens;
-  if (inbam.obtainChrs(chr_names, chr_lens) <= 0) {
-    stop("Failed to read BAM header");
-  }
+  const int chrom_count =
+    bs_open_bam(inbam, bam_file, threads, chr_names, chr_lens);
+  std::vector<int> record_faults(threads, 0);
 
   // Per-thread dense histogram over the full MAPQ domain. No slot is shared.
   std::vector<std::vector<uint64_t> > hist(threads, std::vector<uint64_t>(NBIN, 0ULL));
 
   while (true) {
+    if (bs_any_record_fault(record_faults)) break;   // reported after the loop
     const int state = inbam.fillReads();
     if (state == 1) break;
     if (state == -1 || inbam.GetErrorState() == -1) {
@@ -2438,6 +2664,12 @@ DataFrame mapq_dist_cpp(
       while (true) {
         pbam1_t read(inbam.supplyRead(tid));
         if (!read.validate()) break;
+        // A record ompBAM accepts but that cannot be parsed; see
+        // bs_record_fault(). Reported after the parallel region.
+        {
+          const int fault = bs_record_fault(read, chrom_count);
+          if (fault != BS_FAULT_NONE) { record_faults[tid] = fault; break; }
+        }
 
         const uint32_t flag = read.flag();
         if ((flag & flag_set) != flag_set) continue;
@@ -2454,6 +2686,7 @@ DataFrame mapq_dist_cpp(
   }
 
   inbam.closeFile();
+  bs_stop_on_record_fault(record_faults, bam_file);
 
   // Merge per-thread histograms.
   std::vector<uint64_t> total(NBIN, 0ULL);
@@ -2504,15 +2737,11 @@ static int bamscale_coverage_runs(
     std::vector<std::vector<int> >& out_rl
 ) {
   pbam_in inbam;
-  if (inbam.openFile(bam_file, threads) != 0) {
-    stop("Failed to open BAM file");
-  }
   chr_names.clear();
   chr_lens.clear();
-  const int n_contigs = inbam.obtainChrs(chr_names, chr_lens);
-  if (n_contigs <= 0) {
-    stop("Failed to read BAM header");
-  }
+  const int n_contigs =
+    bs_open_bam(inbam, bam_file, threads, chr_names, chr_lens);
+  std::vector<int> record_faults(threads, 0);
 
   // Per-thread, per-contig interval endpoints. Each covering CIGAR block
   // contributes one start and one end; coverage is recovered by sorting and
@@ -2527,6 +2756,7 @@ static int bamscale_coverage_runs(
       nt, std::vector<std::vector<uint32_t> >(nc));
 
   while (true) {
+    if (bs_any_record_fault(record_faults)) break;   // reported after the loop
     const int state = inbam.fillReads();
     if (state == 1) break;
     if (state == -1 || inbam.GetErrorState() == -1) {
@@ -2542,6 +2772,12 @@ static int bamscale_coverage_runs(
       while (true) {
         pbam1_t read(inbam.supplyRead(tid));
         if (!read.validate()) break;
+        // A record ompBAM accepts but that cannot be parsed; see
+        // bs_record_fault(). Reported after the parallel region.
+        {
+          const int fault = bs_record_fault(read, n_contigs);
+          if (fault != BS_FAULT_NONE) { record_faults[tid] = fault; break; }
+        }
 
         const int32_t ref_id = read.refID();
         if (ref_id < 0 || ref_id >= n_contigs) continue;   // unmapped / bad ref
@@ -2585,6 +2821,7 @@ static int bamscale_coverage_runs(
   }
 
   inbam.closeFile();
+  bs_stop_on_record_fault(record_faults, bam_file);
 
   // Sweep each contig's endpoints into run-length-encoded coverage. Contigs are
   // independent -> parallelise across them. Zero-read contigs yield a single run
@@ -2770,12 +3007,39 @@ std::string bam_coverage_bigwig_cpp(
     stop("libBigWig: %s while writing '%s'", what, out_file);
   };
 
+  if (n_contigs == 0) {
+    // An unaligned BAM declares no reference sequence, so there is no
+    // coordinate space for a bigWig to describe. Say so, rather than write a
+    // file with an empty chromosome list that no reader will accept.
+    fp->isWrite = 0;
+    bwClose(fp);
+    bwCleanup();
+    std::remove(out_file.c_str());
+    stop("'%s' declares no reference sequences (@SQ), so it has no coverage "
+         "to write; bam_read() reads such a file, but a bigWig needs them",
+         bam_file);
+  }
+
   std::vector<const char*> chroms(static_cast<size_t>(n_contigs));
   for (int c = 0; c < n_contigs; ++c) {
     chroms[static_cast<size_t>(c)] = chr_names[static_cast<size_t>(c)].c_str();
   }
 
-  if (bwCreateHdr(fp, zooms)) fail_write("bwCreateHdr failed");
+  // Whether any base is covered at all. Zoom levels summarise the intervals
+  // the writer emits, and only a non-zero run becomes one, so a file with no
+  // covered base must declare no zoom level: asking for levels that nothing
+  // can fill leaves the zoom buffers empty and the writer reads past them.
+  // The same answer decides whether the placeholder interval below is needed,
+  // so it is computed once, before the header is written.
+  bool any_coverage = false;
+  for (int c = 0; c < n_contigs && !any_coverage; ++c) {
+    const std::vector<int>& rv0 = out_rv[static_cast<size_t>(c)];
+    for (size_t k = 0; k < rv0.size(); ++k) {
+      if (rv0[k] > 0) { any_coverage = true; break; }
+    }
+  }
+
+  if (bwCreateHdr(fp, any_coverage ? zooms : 0)) fail_write("bwCreateHdr failed");
   fp->cl = bwCreateChromList(chroms.data(), chr_lens.data(), static_cast<int64_t>(n_contigs));
   if (fp->cl == NULL) fail_write("bwCreateChromList failed");
   if (bwWriteHdr(fp)) fail_write("bwWriteHdr failed");
@@ -2832,6 +3096,28 @@ std::string bam_coverage_bigwig_cpp(
         : bwAppendIntervals(fp, starts.data(), ends.data(), vals.data(),
                             static_cast<uint32_t>(starts.size()));
       if (rc) fail_write("writing intervals failed");
+    }
+  }
+
+  if (!any_coverage) {
+    // No base is covered: an empty BAM, a BAM whose records are all unmapped,
+    // or a `param` that removed every record. With no interval at all
+    // libBigWig writes no data block, and with no data block it writes no
+    // R-tree index either and still reports success, leaving a file whose
+    // fullIndexOffset is zero -- which every kent-derived reader refuses
+    // ("not a chromosome id r-tree index file"), rtracklayer::import()
+    // included. One zero-valued interval gives the file an index, and
+    // importing it then reconstructs all-zero coverage from the header
+    // lengths, which is what the documented equivalent --
+    // rtracklayer::export.bw(bam_coverage(file), out) -- writes for the same
+    // input. An uncovered contig in a file that does have coverage elsewhere
+    // needs nothing: readers already report zero for it.
+    const uint32_t zero_start = 0U;
+    const uint32_t zero_end = 1U;
+    const float zero_val = 0.0f;
+    const char* const first_name = chroms[0];
+    if (bwAddIntervals(fp, &first_name, &zero_start, &zero_end, &zero_val, 1U)) {
+      fail_write("writing the empty-coverage interval failed");
     }
   }
 

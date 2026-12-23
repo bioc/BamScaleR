@@ -447,7 +447,14 @@ test_that("bam_coverage_bigwig parallel output is byte-identical to serial", {
 test_that("GA fast path is identical to readGAlignments (core fields)", {
   skip_if_not_installed("GenomicAlignments")
   bam <- ompBAM::example_BAM("Unsorted")
-  ref <- GenomicAlignments::readGAlignments(Rsamtools::BamFile(bam))
+  # Both sides are asked for the same fields. readGAlignments() returns every
+  # field of `what` as a metadata column, the four that also fill slots
+  # included, so asking BamScaleR for them and the reference for nothing would
+  # compare two different requests.
+  ref <- GenomicAlignments::readGAlignments(
+    Rsamtools::BamFile(bam),
+    param = Rsamtools::ScanBamParam(what = c("rname", "pos", "cigar", "strand"))
+  )
 
   ga1 <- bam_read(bam, what = c("rname", "pos", "cigar", "strand"),
                   as = "GAlignments", threads = 1)
@@ -465,7 +472,8 @@ test_that("GA fast path mcols match readGAlignments param what", {
 
   ref <- GenomicAlignments::readGAlignments(
     Rsamtools::BamFile(bam),
-    param = Rsamtools::ScanBamParam(what = c("flag", "qname"))
+    param = Rsamtools::ScanBamParam(
+      what = c("rname", "pos", "cigar", "strand", "flag", "qname"))
   )
   ga <- bam_read(bam,
                  what = c("rname", "pos", "cigar", "strand", "flag", "qname"),
@@ -475,7 +483,8 @@ test_that("GA fast path mcols match readGAlignments param what", {
   # reversed mcols order must be preserved
   ref2 <- GenomicAlignments::readGAlignments(
     Rsamtools::BamFile(bam),
-    param = Rsamtools::ScanBamParam(what = c("qname", "flag"))
+    param = Rsamtools::ScanBamParam(
+      what = c("rname", "pos", "cigar", "strand", "qname", "flag"))
   )
   ga2 <- bam_read(bam,
                   what = c("rname", "pos", "cigar", "strand", "qname", "flag"),
@@ -490,7 +499,8 @@ test_that("GA fast path honors use.names and filters like readGAlignments", {
   ref <- GenomicAlignments::readGAlignments(
     Rsamtools::BamFile(bam),
     use.names = TRUE,
-    param = Rsamtools::ScanBamParam(what = c("flag", "qname"))
+    param = Rsamtools::ScanBamParam(
+      what = c("rname", "pos", "cigar", "strand", "flag", "qname"))
   )
   ga <- bam_read(bam,
                  what = c("rname", "pos", "cigar", "strand", "flag", "qname"),
@@ -500,7 +510,9 @@ test_that("GA fast path honors use.names and filters like readGAlignments", {
   FLAG <- Rsamtools::scanBamFlag(isMinusStrand = FALSE)
   reff <- GenomicAlignments::readGAlignments(
     Rsamtools::BamFile(bam),
-    param = Rsamtools::ScanBamParam(flag = FLAG, mapqFilter = 10)
+    param = Rsamtools::ScanBamParam(
+      flag = FLAG, mapqFilter = 10,
+      what = c("rname", "pos", "cigar", "strand"))
   )
   gaf <- bam_read(bam, what = c("rname", "pos", "cigar", "strand"),
                   as = "GAlignments", threads = 2,
@@ -688,11 +700,11 @@ test_that("compact decode helpers validate malformed inputs", {
     "`qual` must be a list of raw vectors"
   )
 
-  # A compact `seq` column from bam_read() carries the stored read length as
-  # its `stored_width` attribute; a column without it needs a `qwidth` column.
+  # bam_read() returns the stored read length as the `seq_width` column; a
+  # frame carrying neither that nor `qwidth` cannot be decoded.
   expect_error(
     decode_seqqual_compact(data.frame(seq = I(list(as.raw(c(0x12)))))),
-    "requires a `stored_width` attribute or a `qwidth` column"
+    "requires a `seq_width` column"
   )
 })
 
@@ -924,7 +936,11 @@ test_that("GA fast path output passes validObject(complete = TRUE)", {
 
 test_that("GA fast path warns on out-of-bound alignments like readGAlignments", {
   bam <- .make_test_bam("r1\t0\tchr1\t95\t60\t10M\t*\t0\t0\t*\t*")
-  expect_warning(ref <- GenomicAlignments::readGAlignments(bam), "out-of-bound")
+  expect_warning(
+    ref <- GenomicAlignments::readGAlignments(
+      bam,
+      param = Rsamtools::ScanBamParam(what = c("rname", "pos", "cigar", "strand"))),
+    "out-of-bound")
   expect_warning(
     ga <- bam_read(bam, what = c("rname", "pos", "cigar", "strand"),
                    as = "GAlignments", threads = 1),
@@ -1053,7 +1069,8 @@ test_that("GAlignmentPairs output has the same pairs as readGAlignmentPairs", {
   gp <- bam_read(bam, what = c("rname", "pos", "cigar", "strand", "mapq"),
                  as = "GAlignmentPairs", threads = 2, BPPARAM = NULL)
   ref <- GenomicAlignments::readGAlignmentPairs(
-    bam, param = Rsamtools::ScanBamParam(what = "mapq")
+    bam, param = Rsamtools::ScanBamParam(
+      what = c("rname", "pos", "cigar", "strand", "mapq"))
   )
   expect_identical(length(gp), length(ref))
   expect_identical(.pair_key(gp), .pair_key(ref))
@@ -1062,7 +1079,8 @@ test_that("GAlignmentPairs output has the same pairs as readGAlignmentPairs", {
   expect_false(is.unsorted(
     as.integer(GenomicAlignments::seqnames(f)) * 1e10 + BiocGenerics::start(f)
   ))
-  expect_identical(colnames(S4Vectors::mcols(f)), "mapq")
+  expect_identical(colnames(S4Vectors::mcols(f)),
+                   colnames(S4Vectors::mcols(GenomicAlignments::first(ref))))
 })
 
 test_that("GAlignmentPairs pairs secondary and supplementary alignments correctly", {
@@ -1081,7 +1099,9 @@ test_that("GAlignmentPairs pairs secondary and supplementary alignments correctl
     gp <- bam_read(sec, what = c("rname", "pos", "cigar", "strand"),
                    as = "GAlignmentPairs", BPPARAM = NULL)
   )
-  expect_identical(gp, GenomicAlignments::readGAlignmentPairs(sec))
+  expect_identical(gp, GenomicAlignments::readGAlignmentPairs(
+    sec, param = Rsamtools::ScanBamParam(
+      what = c("rname", "pos", "cigar", "strand"))))
   expect_identical(BiocGenerics::start(GenomicAlignments::first(gp)), c(1000L, 2000L, 3000L))
   expect_identical(BiocGenerics::start(GenomicAlignments::last(gp)), c(1200L, 2100L, 500L))
 
@@ -1095,7 +1115,9 @@ test_that("GAlignmentPairs pairs secondary and supplementary alignments correctl
     gp <- bam_read(sup, what = c("rname", "pos", "cigar", "strand"),
                    as = "GAlignmentPairs", BPPARAM = NULL)
   )
-  expect_identical(gp, GenomicAlignments::readGAlignmentPairs(sup))
+  expect_identical(gp, GenomicAlignments::readGAlignmentPairs(
+    sup, param = Rsamtools::ScanBamParam(
+      what = c("rname", "pos", "cigar", "strand"))))
   expect_identical(BiocGenerics::start(GenomicAlignments::first(gp)), 1000L)
 })
 
@@ -1354,10 +1376,18 @@ test_that("list-form param applies flag and matches names exactly", {
 test_that("use.names = TRUE names GAlignments even without qname in what", {
   bam <- ompBAM::example_BAM("Unsorted")
   core <- c("rname", "pos", "cigar", "strand")
-  ref <- GenomicAlignments::readGAlignments(bam, use.names = TRUE)
+  ref <- GenomicAlignments::readGAlignments(
+    bam, use.names = TRUE,
+    param = Rsamtools::ScanBamParam(what = core))
   ga <- bam_read(bam, what = core, as = "GAlignments", use.names = TRUE, BPPARAM = NULL)
   expect_identical(names(ga), names(ref))
-  expect_identical(ncol(S4Vectors::mcols(ga)), 0L)
+  # The four slot fields are metadata columns too when `what` names them, as
+  # readGAlignments() returns them. `what = character()` asks for none.
+  expect_identical(S4Vectors::mcols(ga), S4Vectors::mcols(ref))
+  expect_identical(
+    ncol(S4Vectors::mcols(bam_read(bam, what = character(), as = "GAlignments",
+                                   use.names = TRUE, BPPARAM = NULL))),
+    0L)
   old <- options(BamScaleR.ga_fastpath = FALSE)
   on.exit(options(old), add = TRUE)
   ga2 <- bam_read(bam, what = core, as = "GAlignments", use.names = TRUE, BPPARAM = NULL)

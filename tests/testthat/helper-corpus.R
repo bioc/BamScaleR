@@ -48,6 +48,42 @@ bs_write_bam <- function(dir, name, records,
     out
 }
 
+# Every field BamScaleR supports, in Rsamtools::scanBamWhat() order. The two
+# that file leaves out, groupid and mate_status, are products of Rsamtools' own
+# mate pairing rather than of the records.
+ALL_WHAT <- c("qname", "flag", "rname", "strand", "pos", "qwidth", "mapq",
+              "cigar", "mrnm", "mpos", "isize", "seq", "qual")
+
+# bam_read(as = "scanBam") against scanBam(), field by field, so that a failure
+# names the field and the file rather than printing two whole lists.
+expect_scanbam_fields <- function(bam, what = ALL_WHAT, tag = character(),
+                                  param = NULL, threads = 1L,
+                                  label = basename(bam)) {
+    if (is.null(param)) {
+        param <- Rsamtools::ScanBamParam(what = what, tag = tag)
+    }
+    ref <- Rsamtools::scanBam(bam, param = param)
+    got <- BamScaleR::bam_read(bam, param = param, as = "scanBam",
+                               threads = threads)
+    expect_identical(length(got), length(ref),
+                     info = sprintf("%s: number of batches", label))
+    for (b in seq_along(ref)) {
+        for (fl in Rsamtools::bamWhat(param)) {
+            expect_identical(
+                got[[b]][[fl]], ref[[b]][[fl]],
+                info = sprintf("%s | batch %d | field %s | threads %d",
+                               label, b, fl, threads)
+            )
+        }
+        expect_identical(
+            got[[b]]$tag, ref[[b]]$tag,
+            info = sprintf("%s | batch %d | tags | threads %d", label, b, threads)
+        )
+    }
+    invisible(NULL)
+}
+
+
 # coverage() of the standard reader's result: the reference that
 # bam_coverage() is compared against.
 bs_reference_coverage <- function(bam) {

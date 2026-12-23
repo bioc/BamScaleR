@@ -8,6 +8,7 @@ decode_seqqual_compact(
   x,
   seq_col = "seq",
   qual_col = "qual",
+  width_col = "seq_width",
   qwidth_col = "qwidth"
 )
 }
@@ -19,14 +20,22 @@ containing compact BamScaleR \code{seq} and/or \code{qual} columns.}
 
 \item{qual_col}{Name of the compact quality column.}
 
-\item{qwidth_col}{Name of a column holding the number of bases stored in
-each record, used to decode compact sequence bytes only when the compact
-\code{seq} column has no \code{stored_width} attribute. \code{bam_read()} attaches that
-attribute, so this is for columns assembled some other way.}
+\item{width_col}{Name of the column holding the number of bases each record
+stores, which \code{bam_read()} returns alongside a compact \code{seq}.}
+
+\item{qwidth_col}{Name of a fallback column to use when \code{width_col} is
+absent, for a frame assembled some other way. Note that \code{bam_read()}'s
+\code{qwidth} field is the CIGAR's query span, not the stored base count, so
+this fallback cannot decode an unmapped record or one whose \code{SEQ} is
+\code{"*"}.}
 }
 \value{
 \code{x} with compact \code{seq} and/or \code{qual} columns replaced by decoded
-character vectors. The input class is preserved.
+character vectors. The input class is preserved. This is a decoder, not a
+normaliser: a frame holding neither \code{seq_col} nor \code{qual_col}, and one
+whose columns have already been decoded, are both errors rather than
+no-ops, so the function is not idempotent and a loop over frames of mixed
+provenance must test before calling it.
 }
 \description{
 Convenience wrapper for converting a compact \code{bam_read()} result back to

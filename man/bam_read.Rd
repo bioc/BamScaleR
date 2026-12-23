@@ -16,7 +16,8 @@ bam_read(
   auto_threads = FALSE,
   use.names = FALSE,
   with.which_label = FALSE,
-  include_unmapped = TRUE
+  include_unmapped = TRUE,
+  strandMode = 1L
 )
 }
 \arguments{
@@ -36,9 +37,21 @@ gives a warning and they are ignored.}
 \item{what}{Character vector of fields to return, similar to
 \code{scanBam(what=...)}. Supported fields are
 \code{qname}, \code{flag}, \code{rname}, \code{strand}, \code{pos}, \code{qwidth}, \code{mapq}, \code{cigar},
-\code{mrnm}, \code{mpos}, \code{isize}, \code{seq}, \code{qual}.}
+\code{mrnm}, \code{mpos}, \code{isize}, \code{seq}, \code{qual}. The two remaining fields of
+\code{Rsamtools::scanBamWhat()}, \code{groupid} and \code{mate_status}, are products of
+\code{Rsamtools}' own mate pairing rather than of the records; asking for
+either gives a warning and it is dropped. With neither \code{what} nor
+\code{param$what} given, the default is
+\code{c("qname", "flag", "rname", "pos", "mapq", "cigar")}, where
+\code{scanBam()}'s default is all thirteen fields; \code{seq} and \code{qual} in
+particular cost far more to return than the rest, so they are asked for
+rather than assumed. Pass \code{Rsamtools::scanBamWhat()} for the full set. An
+explicitly empty \code{what} with no \code{tag} is most likely a mistake, so it
+warns and those same defaults are read, where \code{scanBam()} warns and
+returns nothing; omitting \code{what} asks for them and says nothing.}
 
-\item{tag}{Character vector of 2-letter tag names to extract.}
+\item{tag}{Character vector of 2-letter tag names to extract. A name of any
+other length is an error, as it is in \code{Rsamtools::ScanBamParam()}.}
 
 \item{as}{Output format:
 \itemize{
@@ -62,12 +75,15 @@ extraction. In compact mode, \code{seq} is returned as one \code{raw} vector per
 containing BAM-native packed sequence bytes (two bases per byte), and
 \code{qual} is returned as one \code{raw} vector per read containing per-base Phred
 bytes. These are not plain character strings, and \code{qual} values of \code{255}
-correspond to missing quality values. The compact \code{seq} column carries the
-number of bases stored in each record as its \code{stored_width} attribute,
-which \code{decode_compact_seq()} and \code{decode_seqqual_compact()} use to decode
-the bytes back to base letters; the \code{qwidth} field is not that number, as
-it is the query span of the CIGAR. This mode is currently supported for
-\code{as = "data.frame"} or \code{as = "DataFrame"}.
+correspond to missing quality values. When \code{seq} is requested, the result
+gains a \code{seq_width} column holding the number of bases each record stores,
+which \code{decode_compact_seq()} and \code{decode_seqqual_compact()} need in order
+to decode the packed bytes back to base letters. It is a column rather
+than an attribute so that it survives subsetting and binding. The \code{qwidth}
+field is not that number: it is the query span of the CIGAR, which is \code{NA}
+for an unmapped record and non-zero for a record whose \code{SEQ} is \code{"*"}.
+This mode is currently supported for \code{as = "data.frame"} or
+\code{as = "DataFrame"}.
 }}
 
 \item{threads}{Requested number of OpenMP threads used for
@@ -92,16 +108,31 @@ concurrently active file workers before shrinking per-file threads.}
 \code{what} does not include \code{"qname"}).}
 
 \item{with.which_label}{Logical; if \code{TRUE} and \code{param} includes \code{which},
-an extra \code{which_label} column is returned. It is a character column (or
-mcol), where \code{readGAlignments()} returns a factor \code{Rle}.}
+an extra \code{which_label} column is returned, naming the range each record
+was selected by. For \code{as = "GAlignments"} and \code{as = "GAlignmentPairs"} it
+is a factor \code{Rle} whose levels are every range label in range order, as
+\code{readGAlignments()} returns it; the frame-shaped outputs carry a character
+column, which is what a \code{data.frame} holds. It is ignored, without a
+warning, when \code{param} has no \code{which}, matching this function's own
+documented wording; \code{readGAlignments()} warns that it is ignored and then
+fails anyway, which is a defect in \code{GenomicAlignments:::.bindExtraData}
+rather than a difference worth copying.}
 
 \item{include_unmapped}{Logical; whether unmapped records are retained
 (subject to \code{param$flag} constraints).}
+
+\item{strandMode}{Integer 0, 1 or 2, used only for
+\code{as = "GAlignmentPairs"}, with the meaning
+\code{GenomicAlignments::readGAlignmentPairs()} gives it: which mate's strand
+is taken as the pair's. Any other value is an error.}
 }
 \value{
-If \code{file} is length 1: one object in the format specified by \code{as}.
-If \code{file} has length > 1 (or is a \code{BamFileList}): a named list of outputs,
-one per BAM file.
+If \code{file} is length 1: one object in the format specified by \code{as}, and not
+a list of one, including when it is a length-1 \code{Rsamtools::BamFileList};
+\code{Rsamtools::scanBam()} returns a list in that case. Wrap the result
+yourself where code downstream expects one element per file.
+If \code{file} has length > 1 (or is a \code{BamFileList} of more than one file): a
+named list of outputs, one per BAM file.
 }
 \description{
 \code{bam_read()} is a multithreaded sequential BAM reader built on top of
@@ -147,6 +178,31 @@ use \code{BiocParallel::SnowParam()} (type \code{"SOCK"}) there.
 
 Compatibility notes:
 \itemize{
+\item The file must be seekable. BamScaleR reads the BGZF blocks of one file
+across threads, so it cannot take a named pipe, a FIFO or a process
+substitution such as \verb{<(samtools view -b in.bam)}; such an input stops
+with a header-read error naming the path, where \code{scanBam()} streams it.
+Every entry point behaves the same way.
+\item A \code{Rsamtools::BamFile} or \code{BamFileList} carrying a \code{yieldSize} is read in
+full, with a warning: BamScaleR reads each file in one pass and has no
+record-count limit, where \code{scanBam()} and \code{readGAlignments()} would return
+only that many records per call.
+\item A BAM whose header declares no reference sequence, which is what an
+aligner writes for an entirely unaligned read set, is read: every field is
+returned as \code{scanBam()} returns it, with \code{rname} and \code{mrnm} \code{NA}.
+\code{bam_coverage()} then returns an empty \code{RleList}, and \code{mapq_dist()} and
+\code{fragment_sizes()} return zero rows, since neither counts an unmapped
+record.
+\item A damaged file is reported rather than read past. A header that declares
+more reference sequences, or a longer header text, than the file holds; a
+duplicate \verb{@SQ} \code{SN}; a reference longer than \code{.Machine$integer.max}; and
+a record naming a reference the header does not declare or carrying an
+empty read name are each an error naming the file. A file whose final
+BGZF end-of-file marker is absent, the mark of a truncated transfer, is
+read as far as it goes with a warning, as \code{samtools} and \code{scanBam()} read
+it. Damage that leaves the container intact and a record's fields
+self-consistent is not detected: BamScaleR verifies the BGZF block
+structure while decompressing, not every block's magic bytes.
 \item \code{rname}, \code{mrnm}, and \code{strand} are returned as \code{factor} columns, matching
 \code{Rsamtools::scanBam()}. \code{rname}/\code{mrnm} levels are the BAM header reference
 names, and are \code{NA} when the record stores no reference (not \code{"*"}); a
@@ -167,17 +223,28 @@ width and coverage are those of the real CIGAR. As in \code{scanBam()}, the
 CIGAR.
 \item Region filtering via \code{param$which} is a sequential filter (the whole file
 is read; the BAM index is not used). As in \code{Rsamtools}, a record is kept
-when its alignment overlaps a range. Unlike \code{Rsamtools}, a record that
-overlaps several ranges is returned once, labelled with the first of
-them; records come in file order rather than grouped by range; and
-unmapped records are not returned when \code{which} is set. As in
+when its alignment overlaps a range; a record that is unmapped but stored
+at a reference position -- what a writer does with the unmapped mate of a
+mapped read -- is selected on that stored position, so it is returned, as
+\code{scanBam()} and \verb{samtools view} return it. Unlike \code{Rsamtools}, a record
+that overlaps several ranges is returned once, labelled with the first of
+them, and records come in file order rather than grouped by range. As in
 \code{Rsamtools}, a zero-width range selects nothing, and a range on a
 sequence that is not in the BAM header is an error. Repeated range labels
 are made unique with \code{make.unique()}, one batch per range; a range given
 twice therefore gets an empty second batch, where \code{scanBam()} repeats
 the records.
-\item Flag filtering uses \code{ScanBamFlag} semantics by converting logical flag
-requirements into required-set and required-unset bit masks.
+\item Flag filtering uses \code{ScanBamFlag} semantics, reading the filter's
+\code{keep0}/\code{keep1} masks as integers and converting them into required-set
+and required-unset bit masks. A bit that the filter forbids both set and
+clear, which no record can satisfy, therefore selects nothing, as in
+\code{scanBam()}. A filter that contradicts the output mode itself is an error,
+not an empty result: \code{as = "GAlignments"} cannot hold an unmapped record,
+and \code{as = "GAlignmentPairs"} cannot hold an unpaired one or one whose mate
+is unmapped, so asking for \code{isUnmappedQuery = TRUE}, \code{isPaired = FALSE} or
+\code{hasUnmappedMate = TRUE} in those modes stops with a message naming the
+bit. \code{readGAlignments()} reports the same situation as "BAM flag filters
+to combine are incompatible".
 \item Tag values are returned with their native BAM-derived type, matching
 \code{scanBam()}: integer-valued tags (\code{c}, \code{C}, \code{s}, \code{S}, \code{i}, \code{I}) become
 integer columns (or double when a value exceeds the R integer range),
@@ -190,9 +257,16 @@ A tag of type \code{H} (a hexadecimal byte array, deprecated in the SAM
 specification) is reported as \code{NA}, because ompBAM offers no accessor for
 its bytes, where \code{scanBam()} returns its bytes; in \code{as = "scanBam"} output
 it is \code{NULL} unless some record of the batch carries the same tag with a
-readable type. Absent tag values are \code{NA}; in \code{as = "scanBam"} output a
-tag that no record of a batch carries is \code{NULL}, as \code{scanBam()} returns
-it.
+readable type. Absent tag values are \code{NA}. A tag that no record carries
+has no type to report, so its column is logical \code{NA}, as
+\code{GenomicAlignments::readGAlignments()} returns it; in \code{as = "scanBam"}
+output such a tag is \code{NULL}, as \code{scanBam()} returns it, while a tag that
+records do carry keeps its column and its type even where every value of
+a batch is \code{NA}. A \code{tag} name that is not two characters is an error, as
+it is in \code{Rsamtools::ScanBamParam()}. A tag named more than once is
+returned once per request in \code{as = "scanBam"} output, matching
+\code{scanBam()}; the data-frame outputs, which cannot hold two columns of one
+name, return it once.
 \item \code{seqqual_mode = "compact"} is optimized for throughput-oriented
 benchmarking and returns raw list-columns for \code{seq}/\code{qual}, not ordinary
 sequence or quality strings. In this representation, \code{seq} contains
@@ -200,8 +274,28 @@ BAM-packed nucleotide bytes and \code{qual} contains raw Phred bytes. Compact
 output is intended for users who want to defer or avoid full
 string-materialization costs; use \code{decode_compact_seq()},
 \code{decode_compact_qual()}, or \code{decode_seqqual_compact()} to decode compact
-output back to standard string form when needed.
+output back to standard string form when needed. A decoded sequence is
+the one \code{scanBam()} reports, base for base, including the \code{-} that both
+give for the SAM "same as reference" base (\code{=} in the file, which has no
+letter in the \code{Biostrings} DNA alphabet).
 \item \code{"GAlignments"} and \code{"GAlignmentPairs"} output exclude unmapped records.
+\item Every field of \code{what} becomes a metadata column of a \code{GAlignments} or
+\code{GAlignmentPairs} result, including \code{rname}, \code{strand}, \code{pos} and \code{cigar},
+which also fill slots, as
+\code{GenomicAlignments::readGAlignments()} returns them. Metadata columns
+keep the order \code{what} lists them in, again as the reference does, where
+\code{as = "scanBam"}, \code{"data.frame"} and \code{"DataFrame"} instead report the
+fields in \code{Rsamtools::scanBamWhat()} order, as \code{scanBam()} does. Given no
+\code{what} at all, these two outputs carry no metadata column, as the
+reference carries none.
+\item A \code{GAlignmentPairs} result carrying \code{seq} or \code{qual} can differ from
+\code{GenomicAlignments::readGAlignmentPairs()}'s under \code{identical()} while
+agreeing on every value, every name and the order of the pairs:
+\code{identical()} compares the internal layout of a \code{Biostrings} object, and
+the two reach the result by different routes. BamScaleR's holds the
+paired records' own bases; the reference's keeps the pool it read before
+pairing. Compare such results with \code{all.equal()}, or on \code{as.character()}
+of the column.
 \item For plain \code{as = "GAlignments"} requests (no \code{which}, tags, \code{seq} or
 \code{qual}), the object is assembled from slots built in C++. Every invariant
 checked by the \code{GAlignments} validity method holds by construction, except
@@ -221,15 +315,28 @@ same pairs as \code{GenomicAlignments::readGAlignmentPairs()}, ordered by the
 position of the first mate (pairs whose first mates start at the same
 position may come in a different order). With \code{which}, records are
 filtered before pairing, so only pairs with both mates in the ranges are
-returned, each once, whereas \code{readGAlignmentPairs()} returns every pair
-with at least one mate in a range. Ambiguous mates are dropped, and
+returned, each once. \code{readGAlignmentPairs()} differs twice over, because
+it opens the file with \code{asMates = TRUE}: htslib then fetches the mate of
+every selected record even when that mate lies outside the ranges, and the
+pairs are assembled one range at a time, so a pair is returned once per
+range that selected either mate. Both differences are substantial, not
+marginal: on \code{Rsamtools}' \code{ex1.bam} restricted to \code{seq1:1-1000},
+\code{readGAlignmentPairs()} returns 493 pairs and this reader 381, and over
+the two ranges \code{seq1:1-1000} and \code{seq1:1200-2000} it returns 727 against
+this reader's 522. Use \code{readGAlignmentPairs()} where the rescued mates
+matter.
+Ambiguous mates are dropped, and
 \code{BamFile} read-name options (\code{qnamePrefixEnd}, \code{qnameSuffixStart}) are not
 used. The mates' mcols hold the requested \code{what} fields and tags that are
 not alignment slots, as for \code{as = "GAlignments"}.
 \item \code{as = "scanBam"} returns a strict scan-like list-of-lists:
 without \code{param$which}, it returns one unnamed batch; with \code{param$which},
 it returns one batch per range label (including empty ranges), with
-requested \code{what} fields and \code{tag} values under \verb{$tag}.
+requested \code{what} fields and \code{tag} values under \verb{$tag}. A batch holds only
+what was asked for, \code{which_label} included when \code{with.which_label = TRUE}
+(\code{scanBam()} has no such argument, and names its batches by range
+instead): given \code{tag} and no \code{what}, it is \verb{$tag} alone, as
+\code{scanBam()} returns it.
 In this output mode, \code{seq} and \code{qual} are returned as
 \code{Biostrings::DNAStringSet} and \code{Biostrings::PhredQuality} for closer
 \code{scanBam()} compatibility.

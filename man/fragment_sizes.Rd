@@ -34,7 +34,10 @@ when \code{file} has more than one element.}
 
 \item{max_fragment}{Integer; fragment sizes up to this value are tallied in a
 dense histogram and larger ones in an overflow map. Every observed size is
-returned exactly regardless of this value (default \code{1e5}).}
+returned exactly regardless of this value (default \code{1e5}), so raising it
+changes only where each size is counted. The histogram is allocated once
+per thread before any record is read, at 8 bytes per size per thread, and
+a value asking for more than 1 GiB in total is an error naming the figure.}
 
 \item{drop_mate_unmapped}{Logical; if \code{TRUE} (default), reads that are
 unmapped or whose mate is unmapped (SAM flags \code{0x4}, \code{0x8}) are excluded --

@@ -4,6 +4,7 @@
 #' @importFrom BiocParallel bplapply bpnworkers bpparam
 #' @importFrom BiocGenerics path unlist
 #' @importFrom Rcpp evalCpp
+#' @importFrom XVector compact
 "_PACKAGE"
 
 .onLoad <- function(libname, pkgname) {

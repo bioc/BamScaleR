@@ -4,24 +4,29 @@
 \alias{decode_compact_seq}
 \title{Decode compact BamScaleR sequence output}
 \usage{
-decode_compact_seq(seq, qwidth = attr(seq, "stored_width"))
+decode_compact_seq(seq, qwidth)
 }
 \arguments{
 \item{seq}{A list (or list-column) of \code{raw} vectors produced by compact
 BamScaleR sequence extraction.}
 
 \item{qwidth}{Integer vector giving the number of bases stored in each
-record. This is needed because compact sequence bytes use BAM's 4-bit
-packed encoding (two bases per byte), so the number of bytes leaves the
-width of an odd-length read ambiguous. It defaults to \code{seq}'s
-\code{stored_width} attribute, which \code{bam_read()} attaches to the compact
-column. Note that the \code{qwidth} \emph{field} of \code{bam_read()} is the query span
-of the CIGAR, which is not the stored number of bases for an unmapped
+record, as \code{bam_read()} returns in its \code{seq_width} column. This is needed
+because compact sequence bytes use BAM's 4-bit packed encoding (two bases
+per byte), so the number of bytes leaves the width of an odd-length read
+ambiguous. Note that the \code{qwidth} \emph{field} of \code{bam_read()} is the query
+span of the CIGAR, which is not the stored number of bases for an unmapped
 record (\code{NA}) or for one whose \code{SEQ} is \code{"*"}.}
 }
 \value{
-A character vector containing decoded sequence strings. An entry
-whose width is \code{NA} decodes to \code{NA}.
+A character vector containing decoded sequence strings. A width of
+\code{NA} is an error rather than an \code{NA} sequence, since the width is the only
+thing that makes the packed bytes readable. Each entry must hold exactly
+the \code{ceiling(qwidth / 2)} bytes the width calls for, which is what
+\code{bam_read()} always stores; a longer entry means \code{seq} and \code{seq_width}
+were paired up wrongly and is an error, where it used to decode to a
+silently truncated read. A non-\code{raw} entry is an error whatever its
+width.
 }
 \description{
 Decodes \code{seq} values returned by \code{bam_read(..., seqqual_mode = "compact")}

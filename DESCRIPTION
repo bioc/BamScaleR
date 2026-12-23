@@ -1,7 +1,7 @@
 Package: BamScaleR
 Type: Package
 Title: Bioconductor-Friendly Multithreaded BAM Processing
-Version: 0.99.7
+Version: 0.99.8
 Authors@R: c(
     person("Chirag", "Parsania", email = "chirag.parsania@gmail.com", role = c("aut", "cre"))
   )
@@ -37,7 +37,8 @@ Imports:
     parallel,
     Rcpp,
     Rsamtools,
-    S4Vectors
+    S4Vectors,
+    XVector
 LinkingTo:
     Rcpp,
     ompBAM,

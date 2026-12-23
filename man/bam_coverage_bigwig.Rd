@@ -36,7 +36,13 @@ when \code{file} has more than one element.}
 
 \item{auto_threads}{Logical; if \code{TRUE}, balance the thread / worker split.}
 
-\item{n_zooms}{Maximum number of bigWig zoom levels to generate (default \code{10}).}
+\item{n_zooms}{Maximum number of bigWig zoom levels to generate (default
+\code{10}), between \code{0} and \code{1024}. It is a maximum: only the levels the data
+can fill are written, and the header records that smaller number. The
+upper bound exists because the bigWig header reserves 24 bytes for every
+level asked for and the unused slots are never reclaimed, so an
+unbounded value padded the file -- \code{n_zooms = 65535} turned a 626-byte
+track into 1.57 MB of mostly zeros.}
 
 \item{compress_level}{Integer zlib deflate level for the bigWig blocks: \code{-1}
 (default) uses zlib's default (level 6, matching other bigWig writers); \code{1}
@@ -53,7 +59,9 @@ single-threaded write.}
 (coverage compute / interval write / zoom + index finalize) to stderr.}
 }
 \value{
-The output path(s), invisibly.
+The output path(s), invisibly: a character vector, named by file
+when more than one file was given, so that \code{file.exists()} can be applied
+to it directly.
 }
 \description{
 Computes per-base coverage (identical to \code{\link[=bam_coverage]{bam_coverage()}}) and writes it
@@ -71,6 +79,13 @@ The written values are identical to
 (\code{M}/\code{=}/\code{X}/\code{D} contribute, \code{N} is a gap, \code{I}/\code{S}/\code{H}/\code{P} are ignored; only
 unmapped reads are dropped by default). Coverage values are integers stored as
 the bigWig \code{float} type, which is exact for depths up to \code{2^24}.
+
+\code{n_zooms} and \code{compress_level} must be single non-\code{NA} integers in range,
+and \code{parallel} and \code{verbose} single non-\code{NA} logicals; anything else is an
+error naming the argument, as \code{threads} has always been. \code{outfile} may be
+neither one of the input BAMs nor an index of one (\code{.bai}, \code{.csi},
+\code{.crai}, or the \code{.bai} beside a \code{.bam}), since overwriting an index leaves
+the BAM readable but every indexed query broken.
 }
 \examples{
 bam <- ompBAM::example_BAM("Unsorted")

@@ -2,15 +2,15 @@
    wrong results.
 
    BamScaleR reads BAM files through the ompBAM C++ library (Wong, Bioconductor).
-   Three defects in ompBAM 1.16.0 make a BamScaleR result differ from
-   Rsamtools::scanBam() and GenomicAlignments::readGAlignments() without any
-   error or warning. Two of them are corrected here rather than in R, because
-   the affected code decides what the reader returns; the third is corrected in
-   bamscale.cpp, as noted under Defect 2 below.
+   Five defects in ompBAM 1.16.0 make a BamScaleR result differ from
+   Rsamtools::scanBam() and GenomicAlignments::readGAlignments(), or end the R
+   session outright. Three of them are corrected here rather than in R, because
+   the affected code decides what the reader returns; two are corrected in
+   bamscale.cpp, as noted under Defects 2 and 4 below.
 
    Include this header in place of <ompBAM.hpp>; it includes ompBAM itself.
 
-   This file reproduces most of two ompBAM source files verbatim, because each
+   This file reproduces most of three ompBAM source files verbatim, because each
    of its corrections sits in a function that shares an include guard with
    several others (see the note at the end of each defect). ompBAM's licence
    and copyright notice therefore apply to the greater part of this file and
@@ -113,6 +113,74 @@
 // Suppress ompBAM's pbam1_t_internals.hpp; its functions are defined below.
 #define _pbam1_t_internals
 
+/* --------------------------------------------------------------------------
+   Defect 4 (a `c`-typed tag at a byte offset of 128 or more in its record
+             reads an arbitrary byte of that record) is corrected in
+             bamscale.cpp by bs_tag_val_c(), which reaches the value through
+             p_tagVal() -- the sibling accessor that computes the same address
+             with the width upstream meant to use. No ompBAM internals are
+             needed, so that defect needs nothing here.
+
+   ---------------------------------------------------------------------------
+   Defect 5: the header read trusts the file's own length fields, so a header
+             that does not match the bytes behind it ends the R session or
+             invents reference sequences.
+
+   pbam_in::readHeader() reads four kinds of length straight out of the file
+   and acts on each without checking it, and it ignores the result of every
+   read(), although read() exists to report how many bytes it actually
+   returned. Four separate failures follow, three of which the probe suite
+   reproduced from files that samtools and Rsamtools::scanBam() handle:
+
+     - A reference name of 1,000 characters or more overruns `char
+       chrom_buffer[1000]` and the process dies with a stack buffer overflow
+       (SIGABRT), uncatchable by tryCatch(). SAM v1 sets no length limit on
+       SN, so this file is valid; samtools and scanBam() both read it. This is
+       the one that matters most, because nothing about the file is corrupt.
+
+     - A header text length of 0xFFFFFFF0 reaches malloc(l_text + 1), which
+       wraps in 32-bit arithmetic for the largest values and is never checked
+       for failure in any case, and the read that follows walks off the
+       allocation: SIGSEGV.
+
+     - A reference count of 0xFFFFFFFF loops that many times appending to
+       chr_names, and because a read() that returns nothing is not noticed,
+       the loop neither ends nor fills anything: the session grows without
+       bound until the machine is out of memory.
+
+     - A header whose reference blocks stop short of what n_ref promises
+       leaves l_name and l_ref at whatever was last in the read buffer, so
+       reference sequences are invented from stale bytes. BamScaleR then
+       reports contigs that are not in the file -- nameless, 54 bases long --
+       and drops the records that are, with no error at all. samtools and
+       scanBam() refuse the file.
+
+   The corrected readHeader() below sizes the name buffer from the length it
+   is about to read, and treats a short read as the truncation it is. That one
+   change closes all four, since each of them is the same omission.
+
+   Two further corrections in the same file, both for parity with the standard
+   readers rather than for a crash:
+
+     - obtainChrs() reports a header with no @SQ line as an error. Such a file
+       is a legal unaligned BAM -- what a long-read instrument or a 10x run
+       emits before alignment -- and readGAlignments() and scanBam() read it.
+       It now reports zero references, and the callers in bamscale.cpp accept
+       that; fillReads() carried the same test and is corrected with it.
+
+     - check_file() refuses a BAM whose final BGZF end-of-file block is
+       missing. samtools and Rsamtools read such a file and warn, so BamScaleR
+       now does the same: bs_ompbam_missing_eof() below records it and
+       bamscale.cpp raises an R warning naming the file. The flag is written
+       only from openFile(), before any parallel region starts.
+
+   The remaining three functions of the file are reproduced unchanged because
+   they share its include guard.
+   -------------------------------------------------------------------------- */
+
+// Suppress ompBAM's pbam_in_IO.hpp; its six functions are defined below.
+#define _pbam_in_IO
+
 // [[Rcpp::depends(ompBAM)]]
 #include <ompBAM.hpp>
 
@@ -125,11 +193,10 @@ inline int pbam_in::fillReads() {
     error_state = -1;
     return(-1);
   }
-  if(n_ref == 0) {
-    cout << "No chromosome names stored. Is pbam_in::readHeader() been run yet?\n";
-    error_state = -1;
-    return(-1);
-  }
+  /* BAMSCALER FIX, as Defect 5 above: a header with no @SQ line is a legal
+     unaligned BAM, not a header that has not been read. magic_header, tested
+     just above, already distinguishes the two.
+     Upstream reads:  if(n_ref == 0) { ...error...; return(-1); }             */
 
   // Check if previous reads are all read:
   if(read_cursors.size() > 0) {
@@ -411,6 +478,245 @@ inline uint32_t pbam1_t::search_tag_length(const std::string tag) {
   std::map< std::string, pbam_tag_index >::iterator it = tag_index.find(tag);
   if (it == tag_index.end()) return(0);
   return(tag_index[tag].tag_length);
+}
+
+/* ---------------------------------------------------------------------------
+   pbam_in_IO.hpp, with the header read made to check what it reads.
+   ompBAM 1.16.0, MIT licence, (C) 2021 Alex Chit Hei Wong. Every change is
+   marked BAMSCALER FIX; the other three functions are unchanged.
+   --------------------------------------------------------------------------- */
+
+/* BAMSCALER FIX, as Defect 5 above. Set by check_file() when the BAM's final
+   BGZF end-of-file block is absent, so that bamscale.cpp can warn about the
+   file by name the way Rsamtools does, instead of refusing to read it.
+   Written only from openFile()/SetInputHandle(), which run before any
+   parallel region, and read immediately afterwards on the same thread. */
+static bool bs_ompbam_missing_eof_flag = false;
+static inline void bs_ompbam_clear_missing_eof() {
+  bs_ompbam_missing_eof_flag = false;
+}
+static inline bool bs_ompbam_missing_eof() {
+  return bs_ompbam_missing_eof_flag;
+}
+
+// Public functions:
+
+inline int pbam_in::openFile(std::string filename, unsigned int n_threads) {
+  check_threads(n_threads);
+  clear_buffers();
+
+  IN = new std::ifstream(filename, std::ios::in | std::ifstream::binary);
+  FILENAME = filename;
+  int ret = check_file();
+  return(ret);
+}
+
+inline int pbam_in::SetInputHandle(std::ifstream *in_stream, unsigned int n_threads) {
+  check_threads(n_threads);
+  if(!in_stream) return(-1);
+
+  IN = in_stream;
+  int ret = check_file();
+  return(ret);
+}
+
+inline int pbam_in::closeFile() {
+  clear_buffers(); return(0);
+}
+
+inline int pbam_in::obtainChrs(std::vector<std::string> & s_chr_names, std::vector<uint32_t> & u32_chr_lens) {
+  if(!magic_header) {
+    cout << "Header is not yet read\n";
+    return(-1);
+  }
+  /* BAMSCALER FIX, as Defect 5 above: upstream rejects n_ref == 0 here with
+     "No chromosome names stored", which refuses every legal unaligned BAM.
+     The loop below is empty in that case and the function reports 0, which
+     bamscale.cpp accepts; magic_header above still catches a header that has
+     genuinely not been read.
+     Upstream reads:  if(n_ref == 0) { ...error...; return(-1); }             */
+  s_chr_names.clear();
+  u32_chr_lens.clear();
+  for(unsigned int i = 0; i < n_ref; i++) {
+    s_chr_names.push_back(chr_names.at(i));
+    u32_chr_lens.push_back(chr_lens.at(i));
+  }
+  return((int)n_ref);
+}
+
+// Internals
+
+inline int pbam_in::check_file() {
+  if(!IN->fail()) {
+    // Assign IS_LENGTH
+    IN->seekg(0, std::ios_base::end);
+    IS_LENGTH = tellg();
+
+    /* BAMSCALER FIX, as Defect 5 above: a file shorter than the end-of-file
+       block cannot be a BAM, and seeking to a negative offset below would
+       leave the stream in a state the rest of this function does not expect. */
+    if(IS_LENGTH < (size_t)bamEOFlength) {
+      cout << "Error opening BAM - file is too short to be a BAM file\n";
+      /* BAMSCALER FIX: clear_buffers(), not `IN = NULL`. Upstream's EOF branch
+         dropped the pointer to the ifstream that openFile() allocated on the
+         heap, so the descriptor stayed open and about 78 kB stayed allocated
+         for the life of the session -- and the destructor could not recover
+         either, since its clear_buffers() is guarded by `IN` being non-null.
+         A loop over a directory of damaged BAMs ran the process out of
+         descriptors. */
+      clear_buffers();
+      return(-1);
+    }
+
+    // Check valid BAM EOF:
+    IN->seekg(IS_LENGTH-bamEOFlength, std::ios_base::beg);
+
+    char eof_check[bamEOFlength + 1];
+    IN->read(eof_check, bamEOFlength);
+    /* BAMSCALER FIX, as Defect 5 above: upstream refuses a BAM whose final
+       BGZF end-of-file block is missing. samtools and Rsamtools::scanBam()
+       read such a file and warn, so this records it for bamscale.cpp to warn
+       about and reads on. A record left incomplete by the truncation is still
+       discarded by the length checks in fillReads().
+       Upstream reads:  { ...error...; IN = NULL; return(-1); }               */
+    if(strncmp(bamEOF, eof_check, bamEOFlength) != 0) {
+      bs_ompbam_missing_eof_flag = true;
+    }
+    IN->clear();
+    IN->seekg(0, std::ios_base::beg);
+
+    // Read header. If corrupt header, close everything and output error:
+    int ret = readHeader();
+    if(ret != 0) {
+      clear_buffers();
+    }
+    return(ret);
+     // return(0);
+  } else {
+    return(-1);
+  }
+}
+
+inline int pbam_in::readHeader() {
+  if(magic_header) {
+    cout << "Header is already read\n";
+    return(-1);
+  }
+
+  magic_header = (char*)malloc(8+1);
+  /* BAMSCALER FIX, as Defect 5 above: every allocation and every read in this
+     function is now checked. read() returns the number of bytes it actually
+     copied, which is how a header that stops short of its own length fields
+     is told from one that is whole. */
+  if(!magic_header) {
+    cout << "Error reading BAM header - out of memory\n";
+    return(-1);
+  }
+  if(read(magic_header, 8) != 8) {
+    cout << "Error reading BAM header - file ends inside the magic string\n";
+    free(magic_header); magic_header = NULL;
+    return(-1);
+  }
+  if(strncmp(magic_header, magicstring, 4) != 0) {
+    cout << "Invalid BAM magic string\n";
+    free(magic_header); magic_header = NULL;
+    return(-1);
+  }
+
+  uint32_t * u32 = (uint32_t *)(magic_header + 4);
+  l_text = *u32;
+  /* BAMSCALER FIX: (size_t) so that l_text + 1 cannot wrap to a small
+     allocation that the read below would then overrun, and the result is
+     checked, since a corrupt l_text asks for gigabytes. */
+  headertext = (char*)malloc((size_t)l_text + 1);
+  if(!headertext) {
+    cout << "Error reading BAM header - header text length " << l_text
+         << " could not be allocated; the header is corrupt\n";
+    free(magic_header); magic_header = NULL;
+    return(-1);
+  }
+  if(read(headertext, l_text) != l_text) {
+    cout << "Error reading BAM header - file ends inside the header text\n";
+    free(magic_header); magic_header = NULL;
+    free(headertext); headertext = NULL;
+    return(-1);
+  }
+  headertext[l_text] = '\0';  // BAMSCALER FIX: upstream leaves this byte unset
+
+  char * u32c = (char*)malloc(5);
+  if(!u32c) {
+    cout << "Error reading BAM header - out of memory\n";
+    free(magic_header); magic_header = NULL;
+    free(headertext); headertext = NULL;
+    return(-1);
+  }
+  if(read(u32c, 4) != 4) {
+    cout << "Error reading BAM header - file ends before the reference count\n";
+    free(u32c);
+    free(magic_header); magic_header = NULL;
+    free(headertext); headertext = NULL;
+    return(-1);
+  }
+  u32 = (uint32_t *)u32c;
+  n_ref = *u32;
+  /* BAMSCALER FIX: the name buffer is sized from the length about to be read,
+     where upstream uses char chrom_buffer[1000] and overruns it for any
+     reference name of 1,000 characters or more. A short read ends the loop
+     with an error, so a count larger than the file can hold -- 0xFFFFFFFF in
+     the probe suite -- stops at the first reference that is not there instead
+     of appending for as long as the machine has memory. */
+  std::vector<char> chrom_buffer;
+  std::string chrName;
+  for(unsigned int i = 0; i < n_ref; i++) {
+    if(read(u32c, 4) != 4) {
+      cout << "Error reading BAM header - it names " << n_ref
+           << " reference sequences but holds " << i << "\n";
+      free(u32c);
+      free(magic_header); magic_header = NULL;
+      free(headertext); headertext = NULL;
+      n_ref = 0; chr_names.resize(0); chr_lens.resize(0);
+      return(-1);
+    }
+    u32 = (uint32_t *)u32c;
+    const uint32_t l_name = *u32;
+    if(l_name == 0) {
+      // The stored length counts the terminating NUL, so it is never zero.
+      cout << "Error reading BAM header - reference " << i
+           << " has a name length of zero\n";
+      free(u32c);
+      free(magic_header); magic_header = NULL;
+      free(headertext); headertext = NULL;
+      n_ref = 0; chr_names.resize(0); chr_lens.resize(0);
+      return(-1);
+    }
+    chrom_buffer.resize((size_t)l_name);
+    if(read(&chrom_buffer[0], l_name) != l_name) {
+      cout << "Error reading BAM header - file ends inside the name of "
+           << "reference " << i << "\n";
+      free(u32c);
+      free(magic_header); magic_header = NULL;
+      free(headertext); headertext = NULL;
+      n_ref = 0; chr_names.resize(0); chr_lens.resize(0);
+      return(-1);
+    }
+    chrName = std::string(&chrom_buffer[0], l_name-1);
+    chr_names.push_back(chrName);
+
+    if(read(u32c, 4) != 4) {
+      cout << "Error reading BAM header - file ends before the length of "
+           << "reference " << i << "\n";
+      free(u32c);
+      free(magic_header); magic_header = NULL;
+      free(headertext); headertext = NULL;
+      n_ref = 0; chr_names.resize(0); chr_lens.resize(0);
+      return(-1);
+    }
+    u32 = (uint32_t *)u32c;
+    chr_lens.push_back(*u32);
+  }
+
+  free(u32c);
+  return(0);
 }
 
 #endif  // BAMSCALE_OMPBAM_PATCH_H

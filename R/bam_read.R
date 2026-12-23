@@ -5,6 +5,46 @@
 )
 .bamscale_tag_na_sentinel <- "__BAMSCALE_TAG_NA__"
 
+# Fields of Rsamtools::scanBamWhat() that BamScaleR does not return. They are
+# dropped with a warning rather than rejected, so that
+# `ScanBamParam(what = scanBamWhat())` -- the whole set, which is what a caller
+# writes to ask for everything -- is accepted instead of failing outright.
+.bamscale_unsupported_what <- c("groupid", "mate_status")
+
+# scanBam() returns the fields it was asked for in scanBamWhat() order however
+# they were listed, so a caller may read them by position. Our own order must
+# match in the scan-shaped outputs; see .bamscale_canonical_what().
+.bamscale_canonical_what_order <- c(
+    "qname", "flag", "rname", "strand", "pos", "qwidth", "mapq", "cigar",
+    "mrnm", "mpos", "isize", "seq", "qual"
+)
+
+# Put `what` fields into the order scanBam() reports them in, keeping anything
+# unrecognised (there is none by the time this is called) at the end.
+.bamscale_canonical_what <- function(what) {
+    known <- intersect(.bamscale_canonical_what_order, what)
+    c(known, setdiff(what, known))
+}
+
+# SAM tag names are exactly two characters (SAM v1 section 1.5), and
+# Rsamtools::ScanBamParam() refuses anything else outright. A name of any other
+# length can match no tag, so it came back as a column of NA that looked like a
+# tag the file does not carry. It also kept a name that collides with a `what`
+# field from reaching the frame, where it replaced that field's values with NA:
+# `tag = "flag"` returned an all-NA flag column. No `what` field is two
+# characters long, so this one rule settles both.
+.bamscale_check_tags <- function(tag) {
+    bad <- tag[nchar(tag) != 2L]
+    if (length(bad) > 0L) {
+        stop(
+            "`tag` entries must be two characters, as SAM requires: ",
+            paste0("`", bad, "`", collapse = ", "),
+            call. = FALSE
+        )
+    }
+    invisible(NULL)
+}
+
 .bamscale_field_bits <- c(
     qname = bitwShiftL(1L, 0L),
     flag = bitwShiftL(1L, 1L),
@@ -45,8 +85,20 @@
 #' @param what Character vector of fields to return, similar to
 #'   `scanBam(what=...)`. Supported fields are
 #'   `qname`, `flag`, `rname`, `strand`, `pos`, `qwidth`, `mapq`, `cigar`,
-#'   `mrnm`, `mpos`, `isize`, `seq`, `qual`.
-#' @param tag Character vector of 2-letter tag names to extract.
+#'   `mrnm`, `mpos`, `isize`, `seq`, `qual`. The two remaining fields of
+#'   `Rsamtools::scanBamWhat()`, `groupid` and `mate_status`, are products of
+#'   `Rsamtools`' own mate pairing rather than of the records; asking for
+#'   either gives a warning and it is dropped. With neither `what` nor
+#'   `param$what` given, the default is
+#'   `c("qname", "flag", "rname", "pos", "mapq", "cigar")`, where
+#'   `scanBam()`'s default is all thirteen fields; `seq` and `qual` in
+#'   particular cost far more to return than the rest, so they are asked for
+#'   rather than assumed. Pass `Rsamtools::scanBamWhat()` for the full set. An
+#'   explicitly empty `what` with no `tag` is most likely a mistake, so it
+#'   warns and those same defaults are read, where `scanBam()` warns and
+#'   returns nothing; omitting `what` asks for them and says nothing.
+#' @param tag Character vector of 2-letter tag names to extract. A name of any
+#'   other length is an error, as it is in `Rsamtools::ScanBamParam()`.
 #' @param as Output format:
 #' - `"DataFrame"`: returns `S4Vectors::DataFrame` (default),
 #' - `"data.frame"`: returns base `data.frame`,
@@ -65,12 +117,15 @@
 #'   containing BAM-native packed sequence bytes (two bases per byte), and
 #'   `qual` is returned as one `raw` vector per read containing per-base Phred
 #'   bytes. These are not plain character strings, and `qual` values of `255`
-#'   correspond to missing quality values. The compact `seq` column carries the
-#'   number of bases stored in each record as its `stored_width` attribute,
-#'   which `decode_compact_seq()` and `decode_seqqual_compact()` use to decode
-#'   the bytes back to base letters; the `qwidth` field is not that number, as
-#'   it is the query span of the CIGAR. This mode is currently supported for
-#'   `as = "data.frame"` or `as = "DataFrame"`.
+#'   correspond to missing quality values. When `seq` is requested, the result
+#'   gains a `seq_width` column holding the number of bases each record stores,
+#'   which `decode_compact_seq()` and `decode_seqqual_compact()` need in order
+#'   to decode the packed bytes back to base letters. It is a column rather
+#'   than an attribute so that it survives subsetting and binding. The `qwidth`
+#'   field is not that number: it is the query span of the CIGAR, which is `NA`
+#'   for an unmapped record and non-zero for a record whose `SEQ` is `"*"`.
+#'   This mode is currently supported for `as = "data.frame"` or
+#'   `as = "DataFrame"`.
 #' @param threads Requested number of OpenMP threads used for
 #'   reading/decompression. May be capped when `auto_threads = TRUE`. Values
 #'   above 1 require a build with OpenMP (see the Installation section of
@@ -89,15 +144,29 @@
 #'   (`qname`) are used as object names (they are read for this even when
 #'   `what` does not include `"qname"`).
 #' @param with.which_label Logical; if `TRUE` and `param` includes `which`,
-#'   an extra `which_label` column is returned. It is a character column (or
-#'   mcol), where `readGAlignments()` returns a factor `Rle`.
+#'   an extra `which_label` column is returned, naming the range each record
+#'   was selected by. For `as = "GAlignments"` and `as = "GAlignmentPairs"` it
+#'   is a factor `Rle` whose levels are every range label in range order, as
+#'   `readGAlignments()` returns it; the frame-shaped outputs carry a character
+#'   column, which is what a `data.frame` holds. It is ignored, without a
+#'   warning, when `param` has no `which`, matching this function's own
+#'   documented wording; `readGAlignments()` warns that it is ignored and then
+#'   fails anyway, which is a defect in `GenomicAlignments:::.bindExtraData`
+#'   rather than a difference worth copying.
 #' @param include_unmapped Logical; whether unmapped records are retained
 #'   (subject to `param$flag` constraints).
+#' @param strandMode Integer 0, 1 or 2, used only for
+#'   `as = "GAlignmentPairs"`, with the meaning
+#'   `GenomicAlignments::readGAlignmentPairs()` gives it: which mate's strand
+#'   is taken as the pair's. Any other value is an error.
 #'
 #' @return
-#' If `file` is length 1: one object in the format specified by `as`.
-#' If `file` has length > 1 (or is a `BamFileList`): a named list of outputs,
-#' one per BAM file.
+#' If `file` is length 1: one object in the format specified by `as`, and not
+#' a list of one, including when it is a length-1 `Rsamtools::BamFileList`;
+#' `Rsamtools::scanBam()` returns a list in that case. Wrap the result
+#' yourself where code downstream expects one element per file.
+#' If `file` has length > 1 (or is a `BamFileList` of more than one file): a
+#' named list of outputs, one per BAM file.
 #'
 #' @details
 #' `bam_read()` is intentionally column-compatible with common BAM fields used by
@@ -134,6 +203,31 @@
 #'   use `BiocParallel::SnowParam()` (type `"SOCK"`) there.
 #'
 #' Compatibility notes:
+#' - The file must be seekable. BamScaleR reads the BGZF blocks of one file
+#'   across threads, so it cannot take a named pipe, a FIFO or a process
+#'   substitution such as `<(samtools view -b in.bam)`; such an input stops
+#'   with a header-read error naming the path, where `scanBam()` streams it.
+#'   Every entry point behaves the same way.
+#' - A `Rsamtools::BamFile` or `BamFileList` carrying a `yieldSize` is read in
+#'   full, with a warning: BamScaleR reads each file in one pass and has no
+#'   record-count limit, where `scanBam()` and `readGAlignments()` would return
+#'   only that many records per call.
+#' - A BAM whose header declares no reference sequence, which is what an
+#'   aligner writes for an entirely unaligned read set, is read: every field is
+#'   returned as `scanBam()` returns it, with `rname` and `mrnm` `NA`.
+#'   `bam_coverage()` then returns an empty `RleList`, and `mapq_dist()` and
+#'   `fragment_sizes()` return zero rows, since neither counts an unmapped
+#'   record.
+#' - A damaged file is reported rather than read past. A header that declares
+#'   more reference sequences, or a longer header text, than the file holds; a
+#'   duplicate `@SQ` `SN`; a reference longer than `.Machine$integer.max`; and
+#'   a record naming a reference the header does not declare or carrying an
+#'   empty read name are each an error naming the file. A file whose final
+#'   BGZF end-of-file marker is absent, the mark of a truncated transfer, is
+#'   read as far as it goes with a warning, as `samtools` and `scanBam()` read
+#'   it. Damage that leaves the container intact and a record's fields
+#'   self-consistent is not detected: BamScaleR verifies the BGZF block
+#'   structure while decompressing, not every block's magic bytes.
 #' - `rname`, `mrnm`, and `strand` are returned as `factor` columns, matching
 #'   `Rsamtools::scanBam()`. `rname`/`mrnm` levels are the BAM header reference
 #'   names, and are `NA` when the record stores no reference (not `"*"`); a
@@ -154,17 +248,28 @@
 #'   CIGAR.
 #' - Region filtering via `param$which` is a sequential filter (the whole file
 #'   is read; the BAM index is not used). As in `Rsamtools`, a record is kept
-#'   when its alignment overlaps a range. Unlike `Rsamtools`, a record that
-#'   overlaps several ranges is returned once, labelled with the first of
-#'   them; records come in file order rather than grouped by range; and
-#'   unmapped records are not returned when `which` is set. As in
+#'   when its alignment overlaps a range; a record that is unmapped but stored
+#'   at a reference position -- what a writer does with the unmapped mate of a
+#'   mapped read -- is selected on that stored position, so it is returned, as
+#'   `scanBam()` and `samtools view` return it. Unlike `Rsamtools`, a record
+#'   that overlaps several ranges is returned once, labelled with the first of
+#'   them, and records come in file order rather than grouped by range. As in
 #'   `Rsamtools`, a zero-width range selects nothing, and a range on a
 #'   sequence that is not in the BAM header is an error. Repeated range labels
 #'   are made unique with `make.unique()`, one batch per range; a range given
 #'   twice therefore gets an empty second batch, where `scanBam()` repeats
 #'   the records.
-#' - Flag filtering uses `ScanBamFlag` semantics by converting logical flag
-#'   requirements into required-set and required-unset bit masks.
+#' - Flag filtering uses `ScanBamFlag` semantics, reading the filter's
+#'   `keep0`/`keep1` masks as integers and converting them into required-set
+#'   and required-unset bit masks. A bit that the filter forbids both set and
+#'   clear, which no record can satisfy, therefore selects nothing, as in
+#'   `scanBam()`. A filter that contradicts the output mode itself is an error,
+#'   not an empty result: `as = "GAlignments"` cannot hold an unmapped record,
+#'   and `as = "GAlignmentPairs"` cannot hold an unpaired one or one whose mate
+#'   is unmapped, so asking for `isUnmappedQuery = TRUE`, `isPaired = FALSE` or
+#'   `hasUnmappedMate = TRUE` in those modes stops with a message naming the
+#'   bit. `readGAlignments()` reports the same situation as "BAM flag filters
+#'   to combine are incompatible".
 #' - Tag values are returned with their native BAM-derived type, matching
 #'   `scanBam()`: integer-valued tags (`c`, `C`, `s`, `S`, `i`, `I`) become
 #'   integer columns (or double when a value exceeds the R integer range),
@@ -177,9 +282,16 @@
 #'   specification) is reported as `NA`, because ompBAM offers no accessor for
 #'   its bytes, where `scanBam()` returns its bytes; in `as = "scanBam"` output
 #'   it is `NULL` unless some record of the batch carries the same tag with a
-#'   readable type. Absent tag values are `NA`; in `as = "scanBam"` output a
-#'   tag that no record of a batch carries is `NULL`, as `scanBam()` returns
-#'   it.
+#'   readable type. Absent tag values are `NA`. A tag that no record carries
+#'   has no type to report, so its column is logical `NA`, as
+#'   `GenomicAlignments::readGAlignments()` returns it; in `as = "scanBam"`
+#'   output such a tag is `NULL`, as `scanBam()` returns it, while a tag that
+#'   records do carry keeps its column and its type even where every value of
+#'   a batch is `NA`. A `tag` name that is not two characters is an error, as
+#'   it is in `Rsamtools::ScanBamParam()`. A tag named more than once is
+#'   returned once per request in `as = "scanBam"` output, matching
+#'   `scanBam()`; the data-frame outputs, which cannot hold two columns of one
+#'   name, return it once.
 #' - `seqqual_mode = "compact"` is optimized for throughput-oriented
 #'   benchmarking and returns raw list-columns for `seq`/`qual`, not ordinary
 #'   sequence or quality strings. In this representation, `seq` contains
@@ -187,8 +299,28 @@
 #'   output is intended for users who want to defer or avoid full
 #'   string-materialization costs; use `decode_compact_seq()`,
 #'   `decode_compact_qual()`, or `decode_seqqual_compact()` to decode compact
-#'   output back to standard string form when needed.
+#'   output back to standard string form when needed. A decoded sequence is
+#'   the one `scanBam()` reports, base for base, including the `-` that both
+#'   give for the SAM "same as reference" base (`=` in the file, which has no
+#'   letter in the `Biostrings` DNA alphabet).
 #' - `"GAlignments"` and `"GAlignmentPairs"` output exclude unmapped records.
+#' - Every field of `what` becomes a metadata column of a `GAlignments` or
+#'   `GAlignmentPairs` result, including `rname`, `strand`, `pos` and `cigar`,
+#'   which also fill slots, as
+#'   `GenomicAlignments::readGAlignments()` returns them. Metadata columns
+#'   keep the order `what` lists them in, again as the reference does, where
+#'   `as = "scanBam"`, `"data.frame"` and `"DataFrame"` instead report the
+#'   fields in `Rsamtools::scanBamWhat()` order, as `scanBam()` does. Given no
+#'   `what` at all, these two outputs carry no metadata column, as the
+#'   reference carries none.
+#' - A `GAlignmentPairs` result carrying `seq` or `qual` can differ from
+#'   `GenomicAlignments::readGAlignmentPairs()`'s under `identical()` while
+#'   agreeing on every value, every name and the order of the pairs:
+#'   `identical()` compares the internal layout of a `Biostrings` object, and
+#'   the two reach the result by different routes. BamScaleR's holds the
+#'   paired records' own bases; the reference's keeps the pool it read before
+#'   pairing. Compare such results with `all.equal()`, or on `as.character()`
+#'   of the column.
 #' - For plain `as = "GAlignments"` requests (no `which`, tags, `seq` or
 #'   `qual`), the object is assembled from slots built in C++. Every invariant
 #'   checked by the `GAlignments` validity method holds by construction, except
@@ -208,15 +340,28 @@
 #'   position of the first mate (pairs whose first mates start at the same
 #'   position may come in a different order). With `which`, records are
 #'   filtered before pairing, so only pairs with both mates in the ranges are
-#'   returned, each once, whereas `readGAlignmentPairs()` returns every pair
-#'   with at least one mate in a range. Ambiguous mates are dropped, and
+#'   returned, each once. `readGAlignmentPairs()` differs twice over, because
+#'   it opens the file with `asMates = TRUE`: htslib then fetches the mate of
+#'   every selected record even when that mate lies outside the ranges, and the
+#'   pairs are assembled one range at a time, so a pair is returned once per
+#'   range that selected either mate. Both differences are substantial, not
+#'   marginal: on `Rsamtools`' `ex1.bam` restricted to `seq1:1-1000`,
+#'   `readGAlignmentPairs()` returns 493 pairs and this reader 381, and over
+#'   the two ranges `seq1:1-1000` and `seq1:1200-2000` it returns 727 against
+#'   this reader's 522. Use `readGAlignmentPairs()` where the rescued mates
+#'   matter.
+#'   Ambiguous mates are dropped, and
 #'   `BamFile` read-name options (`qnamePrefixEnd`, `qnameSuffixStart`) are not
 #'   used. The mates' mcols hold the requested `what` fields and tags that are
 #'   not alignment slots, as for `as = "GAlignments"`.
 #' - `as = "scanBam"` returns a strict scan-like list-of-lists:
 #'   without `param$which`, it returns one unnamed batch; with `param$which`,
 #'   it returns one batch per range label (including empty ranges), with
-#'   requested `what` fields and `tag` values under `$tag`.
+#'   requested `what` fields and `tag` values under `$tag`. A batch holds only
+#'   what was asked for, `which_label` included when `with.which_label = TRUE`
+#'   (`scanBam()` has no such argument, and names its batches by range
+#'   instead): given `tag` and no `what`, it is `$tag` alone, as
+#'   `scanBam()` returns it.
 #'   In this output mode, `seq` and `qual` are returned as
 #'   `Biostrings::DNAStringSet` and `Biostrings::PhredQuality` for closer
 #'   `scanBam()` compatibility.
@@ -245,10 +390,12 @@ bam_read <- function(
     auto_threads = FALSE,
     use.names = FALSE,
     with.which_label = FALSE,
-    include_unmapped = TRUE
+    include_unmapped = TRUE,
+    strandMode = 1L
 ) {
     as <- match.arg(as)
     seqqual_mode <- match.arg(seqqual_mode)
+    strandMode <- .bamscale_check_strand_mode(strandMode)
 
     files <- .bamscale_normalize_files(file)
     parallel_plan <- .bamscale_resolve_parallel_plan(
@@ -264,10 +411,33 @@ bam_read <- function(
     if (is.null(what_final)) {
         what_final <- parsed$what
     }
-    if (length(what_final) == 0L) {
-        what_final <- .bamscale_default_what
-    }
+    what_given <- length(what_final) > 0L
     what_final <- unique(as.character(what_final))
+
+    tag_final <- tag
+    if (is.null(tag_final)) {
+        tag_final <- parsed$tag
+    }
+    # scanBam() reports one element per requested tag, repeats included, so a
+    # caller may walk `bamTag(param)` and the result side by side. The reader
+    # needs each tag only once, and a frame cannot hold two columns of the same
+    # name, so the request is kept for the scan-shaped output and the reader
+    # gets the unique set.
+    tag_requested <- as.character(tag_final)
+    tag_final <- unique(tag_requested)
+
+    # Fields of scanBamWhat() that this reader does not return are dropped with
+    # a warning, so that the whole set is usable as `what`.
+    dropped <- intersect(what_final, .bamscale_unsupported_what)
+    if (length(dropped) > 0L) {
+        warning(
+            "`what` field", if (length(dropped) > 1L) "s",
+            " not supported here, and ignored: ",
+            paste0("`", dropped, "`", collapse = ", "),
+            call. = FALSE
+        )
+        what_final <- setdiff(what_final, dropped)
+    }
 
     unsupported <- setdiff(what_final, .bamscale_supported_what)
     if (length(unsupported) > 0L) {
@@ -278,17 +448,55 @@ bam_read <- function(
         )
     }
 
-    tag_final <- tag
-    if (is.null(tag_final)) {
-        tag_final <- parsed$tag
+    .bamscale_check_tags(tag_final)
+
+    # Nothing was asked for. An explicitly empty `what` is most likely a
+    # mistake -- scanBam() warns and returns nothing for it -- so it is
+    # reported before this reader's default fields are read instead. Omitting
+    # `what` altogether is the documented way to ask for those defaults and
+    # says nothing.
+    if (!what_given && length(tag_final) == 0L) {
+        if (!is.null(what)) {
+            warning(
+                "no BAM fields selected: `what` is empty and no `tag` was ",
+                "given. Reading the default fields instead (",
+                paste(.bamscale_default_what, collapse = ", "), ")",
+                call. = FALSE
+            )
+        }
+        what_final <- if (as %in% c("GAlignments", "GAlignmentPairs")) {
+            # readGAlignments() and readGAlignmentPairs() return no metadata
+            # column unless `what` asks for one: the alignment slots come from
+            # fields they always read. Falling back to the frame defaults here
+            # would attach qname, flag and mapq as metadata columns that the
+            # caller never asked for and the reference does not return.
+            character()
+        } else {
+            .bamscale_default_what
+        }
     }
-    tag_final <- unique(as.character(tag_final))
-    tag_final <- tag_final[nzchar(tag_final)]
+
+    # scanBam() reports its fields in scanBamWhat() order however they were
+    # listed, so the three scan-shaped outputs must do the same or a caller
+    # reading a field by position gets a different one.
+    # readGAlignments() does not reorder: its metadata columns come back in the
+    # order asked for, so those two modes keep the caller's order.
+    if (!as %in% c("GAlignments", "GAlignmentPairs")) {
+        what_final <- .bamscale_canonical_what(what_final)
+    }
 
     split_scan_by_which <- identical(as, "scanBam") && nrow(parsed$which) > 0L
     internal_with_which_label <- (isTRUE(with.which_label) && nrow(parsed$which) > 0L) ||
         split_scan_by_which
     internal_include_unmapped <- isTRUE(include_unmapped) && !as %in% c("GAlignments", "GAlignmentPairs")
+
+    # readGAlignments() and readGAlignmentPairs() combine the caller's flag with
+    # the one their output shape requires -- no unmapped record for either, and
+    # paired records with a mapped mate for pairs -- and abort when the two
+    # contradict. Returning an empty object instead made "your filter asks for
+    # records this mode cannot hold" indistinguishable from "the file has none
+    # of those reads", so a port silently analysed nothing.
+    .bamscale_check_flag_vs_mode(parsed$flag_set, parsed$flag_unset, as)
 
     needed_fields <- unique(what_final)
     if (as %in% c("GAlignments", "GAlignmentPairs")) {
@@ -325,6 +533,12 @@ bam_read <- function(
         !isTRUE(internal_with_which_label) &&
         length(tag_final) == 0L &&
         !include_seq && !include_qual &&
+        # readGAlignments() returns a requested `rname`, `strand`, `pos` or
+        # `cigar` as a metadata column as well as in the slot it fills. The
+        # C++ fast path builds metadata columns only for the fields that are
+        # not slots, so such a request takes the generic path, which has the
+        # columns to hand.
+        !any(what_final %in% c("rname", "pos", "cigar", "strand")) &&
         !identical(getOption("BamScaleR.ga_fastpath", TRUE), FALSE)
 
     worker <- function(path_one) {
@@ -372,6 +586,11 @@ bam_read <- function(
         if (isTRUE(internal_with_which_label)) {
             keep <- unique(c(keep, "which_label"))
         }
+        # Compact `seq` is undecodable without the stored read length, so it
+        # travels as a column of its own; see `seqqual_mode` in the docs.
+        if (isTRUE(compact_seqqual) && isTRUE(include_seq)) {
+            keep <- unique(c(keep, "seq_width"))
+        }
         keep <- intersect(keep, colnames(raw_df))
 
         out <- if (as %in% c("GAlignments", "GAlignmentPairs")) {
@@ -387,9 +606,11 @@ bam_read <- function(
             selected_names = keep,
             what = what_final,
             tag = tag_final,
+            tag_requested = tag_requested,
             with.which_label = with.which_label,
             split_scan_by_which = split_scan_by_which,
-            which_df = parsed$which
+            which_df = parsed$which,
+            strandMode = strandMode
         )
     }
 
@@ -507,7 +728,10 @@ bam_count <- function(
 #' @param auto_threads Logical; if `TRUE`, balance the thread / worker split.
 #' @param max_fragment Integer; fragment sizes up to this value are tallied in a
 #'   dense histogram and larger ones in an overflow map. Every observed size is
-#'   returned exactly regardless of this value (default `1e5`).
+#'   returned exactly regardless of this value (default `1e5`), so raising it
+#'   changes only where each size is counted. The histogram is allocated once
+#'   per thread before any record is read, at 8 bytes per size per thread, and
+#'   a value asking for more than 1 GiB in total is an error naming the figure.
 #' @param drop_mate_unmapped Logical; if `TRUE` (default), reads that are
 #'   unmapped or whose mate is unmapped (SAM flags `0x4`, `0x8`) are excluded --
 #'   matching `Rsamtools::scanBam`, which reports their `isize` as `NA` (no
@@ -546,6 +770,31 @@ fragment_sizes <- function(
     )
     threads <- parallel_plan$threads
     parsed <- .bamscale_parse_param(param, supports_which = FALSE)
+
+    # The dense histogram is one 8-byte counter per fragment size from 0 to
+    # `max_fragment`, zero-filled before any record is read and held once per
+    # thread. Raising the knob -- which the help invites, for data whose
+    # fragments are mostly longer than the default -- therefore costs memory
+    # whatever the file contains: max_fragment = 1e8 over 4 threads asks for
+    # 3.8 GB on a two-record BAM, and the largest value as.integer() accepts
+    # over 8 threads asks for 154 GB and the process is killed with nothing to
+    # explain why. The cost is stated and refused here instead.
+    max_fragment <- as.integer(max_fragment)
+    if (length(max_fragment) != 1L || is.na(max_fragment) || max_fragment < 1L) {
+        stop("`max_fragment` must be a positive integer", call. = FALSE)
+    }
+    hist_bytes <- 8 * (as.numeric(max_fragment) + 1) * (threads + 1)
+    hist_cap <- 1024^3   # 1 GiB
+    if (hist_bytes > hist_cap) {
+        stop(
+            "`max_fragment` = ", max_fragment, " with `threads` = ", threads,
+            " needs ", format(round(hist_bytes / 1024^3, 1), nsmall = 1),
+            " GB for the fragment-size histogram, before any record is read. ",
+            "Lower `max_fragment` (sizes above it are still counted exactly, ",
+            "in an overflow map) or lower `threads`; the limit is 1 GB.",
+            call. = FALSE
+        )
+    }
 
     worker <- function(path_one) {
         .Call(
@@ -766,7 +1015,13 @@ bam_coverage <- function(
 #' @param BPPARAM A [BiocParallel::BiocParallelParam] for across-file parallelism
 #'   when `file` has more than one element.
 #' @param auto_threads Logical; if `TRUE`, balance the thread / worker split.
-#' @param n_zooms Maximum number of bigWig zoom levels to generate (default `10`).
+#' @param n_zooms Maximum number of bigWig zoom levels to generate (default
+#'   `10`), between `0` and `1024`. It is a maximum: only the levels the data
+#'   can fill are written, and the header records that smaller number. The
+#'   upper bound exists because the bigWig header reserves 24 bytes for every
+#'   level asked for and the unused slots are never reclaimed, so an
+#'   unbounded value padded the file -- `n_zooms = 65535` turned a 626-byte
+#'   track into 1.57 MB of mostly zeros.
 #' @param compress_level Integer zlib deflate level for the bigWig blocks: `-1`
 #'   (default) uses zlib's default (level 6, matching other bigWig writers); `1`
 #'   to `9` trade file size for speed (`1` is the fastest write and gives the
@@ -779,7 +1034,17 @@ bam_coverage <- function(
 #' @param verbose Logical; if `TRUE`, print a per-phase timing breakdown
 #'   (coverage compute / interval write / zoom + index finalize) to stderr.
 #'
-#' @return The output path(s), invisibly.
+#' @details
+#' `n_zooms` and `compress_level` must be single non-`NA` integers in range,
+#' and `parallel` and `verbose` single non-`NA` logicals; anything else is an
+#' error naming the argument, as `threads` has always been. `outfile` may be
+#' neither one of the input BAMs nor an index of one (`.bai`, `.csi`,
+#' `.crai`, or the `.bai` beside a `.bam`), since overwriting an index leaves
+#' the BAM readable but every indexed query broken.
+#'
+#' @return The output path(s), invisibly: a character vector, named by file
+#'   when more than one file was given, so that `file.exists()` can be applied
+#'   to it directly.
 #'
 #' @seealso [bam_coverage()] for the in-memory `RleList`.
 #' @examples
@@ -842,6 +1107,25 @@ bam_coverage_bigwig <- function(
     if (any(out_full %in% .bamscale_full_path(unname(files)))) {
         stop("`outfile` must not be one of the input BAM files", call. = FALSE)
     }
+    # A BAM's index is part of the caller's input too, and `paste0(bam, ".bai")`
+    # for `paste0(bam, ".bw")` is exactly the slip the guard above exists to
+    # catch: overwriting it leaves the BAM readable but every indexed query
+    # broken.
+    index_paths <- .bamscale_full_path(as.vector(outer(
+        unname(files), c(".bai", ".csi", ".crai"), paste0
+    )))
+    bam_index_paths <- .bamscale_full_path(
+        sub("\\.bam$", ".bai", unname(files), ignore.case = TRUE)
+    )
+    if (any(out_full %in% c(index_paths, bam_index_paths))) {
+        stop("`outfile` must not be an index of the input BAM files", call. = FALSE)
+    }
+    n_zooms <- .bamscale_check_count(n_zooms, "n_zooms", min = 0L, max = 1024L)
+    compress_level <- .bamscale_check_count(
+        compress_level, "compress_level", min = -1L, max = 9L
+    )
+    parallel <- .bamscale_check_flag(parallel, "parallel")
+    verbose <- .bamscale_check_flag(verbose, "verbose")
     parallel_plan <- .bamscale_resolve_parallel_plan(
         threads = threads,
         BPPARAM = BPPARAM,
@@ -875,13 +1159,99 @@ bam_coverage_bigwig <- function(
         BPPARAM = BPPARAM,
         bp_workers = parallel_plan$bp_workers
     )
-    # Return the paths as the caller gave them.
+    # Return the paths as the caller gave them, as a character vector in both
+    # cases: a list of length-1 character vectors made file.exists() on the
+    # return value an error for more than one file and not for one.
+    paths <- outfile
+    names(paths) <- names(files)
     if (length(files) == 1L) {
-        paths <- outfile[[1L]]
-    } else {
-        paths[] <- as.list(outfile)
+        paths <- unname(paths)
     }
     invisible(paths)
+}
+
+# The flag bits each alignment output mode fixes, and so cannot have asked of
+# it in the opposite polarity. `set` names a bit the mode clears; `unset` names
+# one the mode sets.
+.bamscale_mode_flag_conflicts <- list(
+    GAlignments = list(
+        set = c(isUnmappedQuery = 0x4),
+        unset = integer()
+    ),
+    GAlignmentPairs = list(
+        set = c(isUnmappedQuery = 0x4, hasUnmappedMate = 0x8),
+        unset = c(isPaired = 0x1)
+    )
+)
+
+.bamscale_check_flag_vs_mode <- function(flag_set, flag_unset, as) {
+    rules <- .bamscale_mode_flag_conflicts[[as]]
+    if (is.null(rules)) {
+        return(invisible(NULL))
+    }
+    bad <- character()
+    for (nm in names(rules$set)) {
+        if (bitwAnd(flag_set, as.integer(rules$set[[nm]])) != 0L) {
+            bad <- c(bad, sprintf("%s = TRUE", nm))
+        }
+    }
+    for (nm in names(rules$unset)) {
+        if (bitwAnd(flag_unset, as.integer(rules$unset[[nm]])) != 0L) {
+            bad <- c(bad, sprintf("%s = FALSE", nm))
+        }
+    }
+    if (length(bad) > 0L) {
+        stop(
+            sprintf(
+                "`param`'s flag filter cannot be combined with `as = \"%s\"`: it asks for %s, and that output holds only %s. %s",
+                as, paste(bad, collapse = " and "),
+                if (identical(as, "GAlignmentPairs")) {
+                    "paired records whose mate is mapped"
+                } else {
+                    "mapped records"
+                },
+                "readGAlignments() reports this as \"BAM flag filters to combine are incompatible\"."
+            ),
+            call. = FALSE
+        )
+    }
+    invisible(NULL)
+}
+
+# readGAlignmentPairs() takes strandMode 0, 1 or 2; this reader hardcoded 1, so
+# the pairs could not express the other two conventions without a second,
+# after-the-fact `strandMode<-` call.
+.bamscale_check_strand_mode <- function(x) {
+    v <- suppressWarnings(as.integer(x))
+    if (length(v) != 1L || is.na(v) || !v %in% c(0L, 1L, 2L)) {
+        stop("`strandMode` must be 0, 1 or 2", call. = FALSE)
+    }
+    v
+}
+
+# `n_zooms` and `compress_level` reach C++ as plain ints, where NA_INTEGER is
+# INT_MIN: the logicals then tested as TRUE and the counts were taken as a
+# nonsensical level, with no error and no warning, while `threads` in the same
+# signature already refused NA.
+.bamscale_check_count <- function(x, name, min, max) {
+    v <- suppressWarnings(as.integer(x))
+    if (length(v) != 1L || is.na(v)) {
+        stop(sprintf("`%s` must be a single integer, not NA", name), call. = FALSE)
+    }
+    if (v < min || v > max) {
+        stop(
+            sprintf("`%s` must be between %d and %d, not %d", name, min, max, v),
+            call. = FALSE
+        )
+    }
+    v
+}
+
+.bamscale_check_flag <- function(x, name) {
+    if (!is.logical(x) || length(x) != 1L || is.na(x)) {
+        stop(sprintf("`%s` must be TRUE or FALSE", name), call. = FALSE)
+    }
+    x
 }
 
 # Full form of a path for comparison and for workers: '~' expanded, symbolic
@@ -910,16 +1280,21 @@ bam_coverage_bigwig <- function(
 #' @param seq A list (or list-column) of `raw` vectors produced by compact
 #'   BamScaleR sequence extraction.
 #' @param qwidth Integer vector giving the number of bases stored in each
-#'   record. This is needed because compact sequence bytes use BAM's 4-bit
-#'   packed encoding (two bases per byte), so the number of bytes leaves the
-#'   width of an odd-length read ambiguous. It defaults to `seq`'s
-#'   `stored_width` attribute, which `bam_read()` attaches to the compact
-#'   column. Note that the `qwidth` *field* of `bam_read()` is the query span
-#'   of the CIGAR, which is not the stored number of bases for an unmapped
+#'   record, as `bam_read()` returns in its `seq_width` column. This is needed
+#'   because compact sequence bytes use BAM's 4-bit packed encoding (two bases
+#'   per byte), so the number of bytes leaves the width of an odd-length read
+#'   ambiguous. Note that the `qwidth` *field* of `bam_read()` is the query
+#'   span of the CIGAR, which is not the stored number of bases for an unmapped
 #'   record (`NA`) or for one whose `SEQ` is `"*"`.
 #'
-#' @return A character vector containing decoded sequence strings. An entry
-#'   whose width is `NA` decodes to `NA`.
+#' @return A character vector containing decoded sequence strings. A width of
+#'   `NA` is an error rather than an `NA` sequence, since the width is the only
+#'   thing that makes the packed bytes readable. Each entry must hold exactly
+#'   the `ceiling(qwidth / 2)` bytes the width calls for, which is what
+#'   `bam_read()` always stores; a longer entry means `seq` and `seq_width`
+#'   were paired up wrongly and is an error, where it used to decode to a
+#'   silently truncated read. A non-`raw` entry is an error whatever its
+#'   width.
 #'
 #' @seealso [decode_compact_qual()], [decode_seqqual_compact()], [bam_read()]
 #'
@@ -929,16 +1304,19 @@ bam_coverage_bigwig <- function(
 #'   qwidth = 4L
 #' )
 #' @export
-decode_compact_seq <- function(seq, qwidth = attr(seq, "stored_width")) {
+decode_compact_seq <- function(seq, qwidth) {
     if (!is.list(seq)) {
         stop("`seq` must be a list of raw vectors from compact BamScaleR output", call. = FALSE)
     }
-    if (is.null(qwidth)) {
-        stop(
-            "`seq` carries no `stored_width` attribute, so `qwidth` must be given: ",
-            "it is the number of bases stored in each record",
-            call. = FALSE
-        )
+    # as.integer() on a factor gives the level's index, not its label, so a
+    # width of factor("4") silently became 1 and the sequence was decoded to its
+    # first base. A logical width went the same way. Every other bad width here
+    # raises an error, so this one does too rather than return a short read.
+    if (!is.numeric(qwidth) && !is.logical(qwidth)) {
+        stop("`qwidth` must be numeric; got ", class(qwidth)[[1L]], call. = FALSE)
+    }
+    if (is.logical(qwidth) && !all(is.na(qwidth))) {
+        stop("`qwidth` must be numeric; got logical", call. = FALSE)
     }
     qwidth <- as.integer(qwidth)
     if (length(seq) != length(qwidth)) {
@@ -983,13 +1361,20 @@ decode_compact_qual <- function(qual) {
 #'   containing compact BamScaleR `seq` and/or `qual` columns.
 #' @param seq_col Name of the compact sequence column.
 #' @param qual_col Name of the compact quality column.
-#' @param qwidth_col Name of a column holding the number of bases stored in
-#'   each record, used to decode compact sequence bytes only when the compact
-#'   `seq` column has no `stored_width` attribute. `bam_read()` attaches that
-#'   attribute, so this is for columns assembled some other way.
+#' @param width_col Name of the column holding the number of bases each record
+#'   stores, which `bam_read()` returns alongside a compact `seq`.
+#' @param qwidth_col Name of a fallback column to use when `width_col` is
+#'   absent, for a frame assembled some other way. Note that `bam_read()`'s
+#'   `qwidth` field is the CIGAR's query span, not the stored base count, so
+#'   this fallback cannot decode an unmapped record or one whose `SEQ` is
+#'   `"*"`.
 #'
 #' @return `x` with compact `seq` and/or `qual` columns replaced by decoded
-#'   character vectors. The input class is preserved.
+#'   character vectors. The input class is preserved. This is a decoder, not a
+#'   normaliser: a frame holding neither `seq_col` nor `qual_col`, and one
+#'   whose columns have already been decoded, are both errors rather than
+#'   no-ops, so the function is not idempotent and a loop over frames of mixed
+#'   provenance must test before calling it.
 #'
 #' @seealso [decode_compact_seq()], [decode_compact_qual()], [bam_read()]
 #'
@@ -999,7 +1384,8 @@ decode_compact_qual <- function(qual) {
 #' x$qual <- I(list(as.raw(c(0L, 1L, 2L, 3L))))
 #' decode_seqqual_compact(x)
 #' @export
-decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth_col = "qwidth") {
+decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual",
+                                  width_col = "seq_width", qwidth_col = "qwidth") {
     if (is.null(names(x))) {
         stop("`x` must be a named data.frame, DataFrame, or list-like object", call. = FALSE)
     }
@@ -1014,20 +1400,20 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
     out <- x
 
     if (has_seq) {
-        # `bam_read()` attaches the stored read length to the compact column.
-        # Fall back to `qwidth_col` for a column built some other way, though
+        # `bam_read()` returns the stored read length in `seq_width`. Fall back
+        # to `qwidth_col` for a frame assembled some other way, noting that
         # `qwidth` is the CIGAR's query span and so is not the stored length of
-        # an unmapped record or one whose SEQ is "*".
-        stored_width <- attr(x[[seq_col]], "stored_width")
-        if (is.null(stored_width)) {
-            if (!(qwidth_col %in% names(x))) {
-                stop(
-                    "Compact `seq` decoding requires a `stored_width` attribute ",
-                    "or a `qwidth` column",
-                    call. = FALSE
-                )
-            }
-            stored_width <- x[[qwidth_col]]
+        # an unmapped record or of one whose SEQ is "*".
+        stored_width <- if (width_col %in% names(x)) {
+            x[[width_col]]
+        } else if (qwidth_col %in% names(x)) {
+            x[[qwidth_col]]
+        } else {
+            stop(
+                "Compact `seq` decoding requires a `", width_col, "` column ",
+                "(as `bam_read()` returns) or a `", qwidth_col, "` column",
+                call. = FALSE
+            )
         }
         out[[seq_col]] <- decode_compact_seq(x[[seq_col]], stored_width)
     }
@@ -1135,6 +1521,15 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
     if (length(threads) != 1L || is.na(threads) || threads < 1L) {
         stop("`threads` must be a positive integer", call. = FALSE)
     }
+    # The decision below is made with isTRUE(), so anything that is not a
+    # logical -- `1`, `"TRUE"`, `"yes"` -- behaved as FALSE and the
+    # oversubscription cap was quietly not applied, leaving, for example, 8
+    # workers each asking for 24 threads on a 96-core host. Results were
+    # unaffected; only the plan was.
+    if (!is.logical(auto_threads) || length(auto_threads) != 1L ||
+        is.na(auto_threads)) {
+        stop("`auto_threads` must be TRUE or FALSE", call. = FALSE)
+    }
     .bamscale_warn_if_no_openmp(threads)
     # Without OpenMP each file is read on one thread whatever `threads` says;
     # plan with that, so auto_threads does not give up BiocParallel workers to
@@ -1240,7 +1635,19 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
         workers_target <- min(workers_target, n_bp, n_files)
     }
 
-    if (workers_target <= 1L) {
+    # Processed in this process when `BPPARAM` is NULL, and when there is only
+    # one file: nothing can be spread across workers then, and reading it here
+    # keeps the warnings the reader raises -- a missing end-of-file block, an
+    # ignored `yieldSize` -- which a forked BiocParallel worker swallows, as
+    # well as sparing a fork of the whole session.
+    # With more than one file, a param that resolves to a single worker --
+    # SerialParam(), MulticoreParam(1), or any param that auto_threads capped
+    # to one -- still goes through bplapply(), because a caller who passed a
+    # BPPARAM asked for BiocParallel's error contract: stop.on.error, logging,
+    # and per-task results from bptry(). Short-circuiting to lapply() on the
+    # worker count dropped all three, so one damaged file threw away every
+    # other file's result, while the same call with two workers recovered them.
+    if (is.null(BPPARAM) || n_files <= 1L) {
         out <- lapply(files, FUN)
     } else {
         cap_needed <- workers_target < min(n_bp, n_files)
@@ -1294,6 +1701,23 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
     out
 }
 
+# One naming rule for every input container: a name the caller gave is kept,
+# and anything missing or empty falls back to the file's basename. The
+# character and BamFileList paths used to disagree -- one kept an empty name,
+# so the element could not be reached by name, and the other threw away every
+# name as soon as one was empty.
+.bamscale_file_names <- function(nm, paths) {
+    base <- basename(paths)
+    if (is.null(nm)) {
+        return(base)
+    }
+    nm <- as.character(nm)
+    length(nm) <- length(paths)
+    blank <- is.na(nm) | !nzchar(nm)
+    nm[blank] <- base[blank]
+    nm
+}
+
 .bamscale_normalize_files <- function(file) {
     if (is.character(file)) {
         if (length(file) < 1L || any(!nzchar(file))) {
@@ -1303,14 +1727,16 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
             missing <- file[!file.exists(file)]
             stop("BAM file(s) not found: ", paste(missing, collapse = ", "), call. = FALSE)
         }
+        # The names are taken before .bamscale_abs_path(), whose as.character()
+        # drops them.
         nm <- names(file)
-        if (is.null(nm)) nm <- basename(file)
         file <- .bamscale_abs_path(file)
-        names(file) <- nm
+        names(file) <- .bamscale_file_names(nm, file)
         return(file)
     }
 
     if (methods::is(file, "BamFile")) {
+        .bamscale_warn_yield_size(Rsamtools::yieldSize(file))
         p <- as.character(BiocGenerics::path(file))
         nm <- if (!is.null(names(file)) && nzchar(names(file)[1L])) names(file)[1L] else basename(p)
         if (!file.exists(p)) stop("BAM file not found: ", p, call. = FALSE)
@@ -1320,9 +1746,12 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
     }
 
     if (methods::is(file, "BamFileList")) {
+        .bamscale_warn_yield_size(Rsamtools::yieldSize(file))
+        if (length(file) < 1L) {
+            stop("`file` must contain non-empty BAM paths", call. = FALSE)
+        }
         p <- vapply(file, function(x) as.character(BiocGenerics::path(x)), FUN.VALUE = character(1))
-        nm <- names(file)
-        if (is.null(nm) || any(!nzchar(nm))) nm <- basename(p)
+        nm <- .bamscale_file_names(names(file), p)
         if (any(!file.exists(p))) {
             missing <- p[!file.exists(p)]
             stop("BAM file(s) not found: ", paste(missing, collapse = ", "), call. = FALSE)
@@ -1335,12 +1764,40 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
     stop("`file` must be character, BamFile, or BamFileList", call. = FALSE)
 }
 
+# A BamFile's yieldSize asks scanBam() and readGAlignments() to return only
+# that many records. This reader has no record-count limit -- it reads a file
+# in parallel across threads, so there is no single cursor to stop at -- and
+# returns every record. Ignoring that quietly would make a yieldSize call look
+# like it had worked, so it is reported, as the unsupported `param` settings
+# are.
+.bamscale_warn_yield_size <- function(ys) {
+    ys <- suppressWarnings(as.numeric(ys))
+    ys <- ys[!is.na(ys)]
+    if (length(ys) > 0L && any(ys > 0)) {
+        warning(
+            "`yieldSize` is not supported here, and ignored: every record is ",
+            "read. Use `param`'s `which` to read part of a file.",
+            call. = FALSE
+        )
+    }
+    invisible(NULL)
+}
+
 # Absolute form of input paths: '~' expanded and relative paths prefixed with
 # the working directory, without following symbolic links. The C reader does
 # not expand '~', and a BiocParallel worker may run in another directory.
 .bamscale_abs_path <- function(p) {
     p <- path.expand(as.character(p))
-    rel <- !grepl("^(/|\\\\|[A-Za-z]:)", p)
+    # A leading drive letter or backslash is absolute on Windows only: on a
+    # POSIX filesystem "p:q.bam" and "\\back.bam" are ordinary relative names,
+    # and leaving them alone handed a worker with a different working directory
+    # a path it could not open.
+    pattern <- if (.Platform$OS.type == "windows") {
+        "^(/|\\\\|[A-Za-z]:)"
+    } else {
+        "^/"
+    }
+    rel <- !grepl(pattern, p)
     p[rel] <- file.path(getwd(), sub("^(\\./)+", "", p[rel]))
     p
 }
@@ -1410,7 +1867,7 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
     out$what <- as.character(Rsamtools::bamWhat(param))
     out$tag <- as.character(Rsamtools::bamTag(param))
 
-    flag <- Rsamtools::bamFlag(param)
+    flag <- Rsamtools::bamFlag(param, asInteger = TRUE)
     masks <- .bamscale_scan_flag_masks(flag)
     out$flag_set <- masks$set
     out$flag_unset <- masks$unset
@@ -1447,6 +1904,33 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
 }
 
 .bamscale_scan_flag_masks <- function(flag_obj) {
+    # Rsamtools stores a flag filter as the pair (keep0, keep1): a record whose
+    # FLAG is `f` is kept when every bit that is set in `f` is also set in
+    # keep1, and every bit that is clear in `f` is set in keep0. Reading the
+    # filter in its logical form instead -- TRUE / FALSE / NA per named bit --
+    # cannot express all four keep0 x keep1 states: a bit that is forbidden
+    # both set and clear, which no record can satisfy, looks the same as a bit
+    # that must be clear. A filter built by hand that way kept every record
+    # whose bit was clear, where scanBam() correctly returned none.
+    #
+    # Taken as integers the two masks translate exactly: a bit absent from
+    # keep0 must be set, and a bit absent from keep1 must be clear. A bit
+    # absent from both lands in both masks, and the reader's own tests --
+    # (flag & set) == set and (flag & unset) == 0 -- then reject every record,
+    # which is the right answer.
+    keep <- NULL
+    if (is.numeric(flag_obj) && length(flag_obj) == 2L) {
+        keep <- as.integer(flag_obj)
+    }
+    if (!is.null(keep) && !anyNA(keep)) {
+        bits <- 0xFFFL   # the twelve FLAG bits Rsamtools names
+        return(list(
+            set = bitwAnd(bitwNot(keep[[1L]]), bits),
+            unset = bitwAnd(bitwNot(keep[[2L]]), bits)
+        ))
+    }
+
+    # Fall back to the named-logical form for anything else.
     bit_map <- c(
         isPaired = 0x1L,
         isProperPair = 0x2L,
@@ -1564,9 +2048,25 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
     df
 }
 
+# Attributes the C++ reader puts on its frame for this file's own use: the
+# header's sequence names and lengths (needed to build a GAlignments seqinfo),
+# the sentinel that marks an absent tag, and the path read. None of them belong
+# to the result, and `bam_file` would hand the caller an absolute path they
+# never asked for. `[` drops them, so only the whole-frame shortcut had to.
+.bamscale_internal_attrs <- c(
+    "seqnames_header", "seqlengths_header", "tag_na_sentinel", "bam_file"
+)
+
+.bamscale_drop_internal_attrs <- function(df) {
+    for (a in .bamscale_internal_attrs) {
+        if (!is.null(attr(df, a, exact = TRUE))) attr(df, a) <- NULL
+    }
+    df
+}
+
 .bamscale_select_output_df <- function(df, keep) {
     if (identical(keep, names(df))) {
-        return(df)
+        return(.bamscale_drop_internal_attrs(df))
     }
     df[, keep, drop = FALSE]
 }
@@ -1590,12 +2090,29 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
     GenomeInfoDb::Seqinfo(seqnames = as.character(seqlevels), seqlengths = seqlen)
 }
 
+# `seq` and `qual` arrive as Biostrings objects whose letters all live in one
+# shared pool, and subsetting one keeps the whole pool and records an offset
+# into it. The letters are then right but the object is not identical() to the
+# one scanBam() or readGAlignments() returns for the same records, because
+# theirs was built from those records alone: a batch after the first starts at
+# a non-zero offset, and comparing the two with identical() -- which compares
+# the pool, not just the letters -- says they differ. XVector::compact() drops
+# the unused part of the pool, which makes the subset identical to a freshly
+# built object (verified for DNAStringSet, PhredQuality, the empty set, and
+# named sets). Any other column is returned unchanged.
+.bamscale_compact_xvector <- function(x) {
+    if (methods::is(x, "XVectorList") || methods::is(x, "XVector")) {
+        return(XVector::compact(x))
+    }
+    x
+}
+
 .bamscale_subset_metadata <- function(df, idx, cols) {
     if (length(cols) == 0L) {
         return(S4Vectors::make_zero_col_DFrame(length(idx)))
     }
 
-    vals <- lapply(cols, function(nm) df[[nm]][idx])
+    vals <- lapply(cols, function(nm) .bamscale_compact_xvector(df[[nm]][idx]))
     names(vals) <- cols
     out <- do.call(S4Vectors::DataFrame, c(vals, list(check.names = FALSE)))
     rownames(out) <- NULL
@@ -1610,9 +2127,11 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
     selected_names = names(selected_df),
     what = character(),
     tag = character(),
+    tag_requested = tag,
     with.which_label = FALSE,
     split_scan_by_which = FALSE,
-    which_df = .bamscale_empty_which()
+    which_df = .bamscale_empty_which(),
+    strandMode = 1L
 ) {
     if (identical(as, "data.frame")) {
         return(selected_df)
@@ -1627,23 +2146,30 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
             selected_df,
             raw_df,
             use.names = use.names,
-            selected_names = selected_names
+            selected_names = selected_names,
+            mcol_names = unique(c(
+                what, tag, if (isTRUE(with.which_label)) "which_label"
+            )),
+            which_labels = which_df$label
         ))
     }
 
     if (identical(as, "GAlignmentPairs")) {
         # The mcols of each mate hold the requested fields and tags that are
         # not alignment slots (as for as = "GAlignments").
-        mcol_names <- setdiff(
-            unique(c(what, tag, if (isTRUE(with.which_label)) "which_label")),
-            c("rname", "pos", "cigar", "strand")
-        )
+        # As for as = "GAlignments": the slot fields stay as metadata columns
+        # too, which is what readGAlignmentPairs() returns.
+        mcol_names <- unique(c(
+            what, tag, if (isTRUE(with.which_label)) "which_label"
+        ))
         return(.bamscale_as_galignment_pairs(
             selected_df,
             raw_df,
             use.names = use.names,
             selected_names = selected_names,
-            mcol_names = mcol_names
+            mcol_names = mcol_names,
+            which_labels = which_df$label,
+            strandMode = strandMode
         ))
     }
 
@@ -1651,16 +2177,17 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
         return(.bamscale_as_scanbam(
             selected_df,
             what = what,
-            tag = tag,
+            tag = tag_requested,
             split_by_which = split_scan_by_which,
-            which_df = which_df
+            which_df = which_df,
+            with.which_label = with.which_label
         ))
     }
 
     stop("Unsupported `as`: ", as, call. = FALSE)
 }
 
-.bamscale_as_scanbam <- function(selected_df, what, tag, split_by_which = FALSE, which_df = .bamscale_empty_which()) {
+.bamscale_as_scanbam <- function(selected_df, what, tag, split_by_which = FALSE, which_df = .bamscale_empty_which(), with.which_label = FALSE) {
     df <- as.data.frame(selected_df, stringsAsFactors = FALSE)
 
     if (isTRUE(split_by_which)) {
@@ -1689,7 +2216,14 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
     }
 
     fields <- unique(as.character(what))
-    tags <- unique(as.character(tag))
+    # with.which_label was honoured by the four other output modes and silently
+    # dropped here, even though the column had been read: a batch holds what
+    # was asked for, and which_label was asked for.
+    if (isTRUE(with.which_label) && "which_label" %in% names(df)) {
+        fields <- unique(c(fields, "which_label"))
+    }
+    # Repeats are kept: scanBam() returns one element per requested tag.
+    tags <- as.character(tag)
 
     out <- vector("list", length(batches))
     nms <- names(batches)
@@ -1699,7 +2233,9 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
 
         for (field in fields) {
             if (field %in% names(df)) {
-                rec[[field]] <- df[[field]][idx]
+                # Each batch owns its letters, as scanBam()'s does; see
+                # .bamscale_compact_xvector().
+                rec[[field]] <- .bamscale_compact_xvector(df[[field]][idx])
             } else {
                 rec[[field]] <- .bamscale_empty_field(field, length(idx))
             }
@@ -1707,16 +2243,22 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
 
         if (length(tags) > 0L) {
             tag_list <- stats::setNames(vector("list", length(tags)), tags)
-            for (tg in tags) {
+            for (ti in seq_along(tags)) {
+                tg <- tags[[ti]]
                 values <- if (tg %in% names(df)) {
                     df[[tg]][idx]
                 } else {
-                    rep(NA_character_, length(idx))
+                    rep(NA, length(idx))
                 }
                 # Rsamtools::scanBam() returns NULL, not a column of NA, for a
-                # tag that none of the batch's records carries.
-                if (all(is.na(values))) values <- NULL
-                tag_list[tg] <- list(values)
+                # tag no record carries. The reader reports such a tag as a
+                # logical column, since an absent tag has no type (see
+                # TagColumn::finalize in src/bamscale.cpp), so testing the type
+                # distinguishes it from a tag that is present and whose values
+                # happen all to be NA -- an `i` tag holding INT32_MIN, say --
+                # which keeps its column and its type.
+                if (is.logical(values) && all(is.na(values))) values <- NULL
+                tag_list[ti] <- list(values)
             }
             rec$tag <- tag_list
         }
@@ -1848,7 +2390,16 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
     ga
 }
 
-.bamscale_as_galignments <- function(selected_df, raw_df, use.names = FALSE, selected_names = names(selected_df), row_index = NULL) {
+# readGAlignments() returns which_label as a factor Rle whose levels are every
+# range label, in range order, whether or not a range matched anything. The
+# reader hands the labels up as a character vector, so the two alignment modes
+# convert here; the frame-shaped outputs keep the character column, which is
+# what a data.frame holds.
+.bamscale_which_label_rle <- function(x, which_labels) {
+    S4Vectors::Rle(factor(as.character(x), levels = as.character(which_labels)))
+}
+
+.bamscale_as_galignments <- function(selected_df, raw_df, use.names = FALSE, selected_names = names(selected_df), row_index = NULL, mcol_names = NULL, which_labels = character()) {
     required <- c("rname", "pos", "cigar", "strand")
     if (!all(required %in% selected_names)) {
         stop(
@@ -1867,7 +2418,17 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
     }
 
     selected_names <- intersect(selected_names, names(selected_df))
-    extra_names <- setdiff(selected_names, c("rname", "pos", "cigar", "strand"))
+    # readGAlignments() keeps every field of `what` as a metadata column, the
+    # four that also fill slots included: `what = c("rname", "pos")` gives two
+    # metadata columns there, where dropping them gave none here and
+    # mcols(x)$pos was NULL. `mcol_names` is the caller's own request; without
+    # one, fall back to the fields that are not slots, which is what the
+    # internal callers that fill slots from added fields need.
+    extra_names <- if (is.null(mcol_names)) {
+        setdiff(selected_names, c("rname", "pos", "cigar", "strand"))
+    } else {
+        intersect(mcol_names, names(selected_df))
+    }
     header_seqnames <- attr(raw_df, "seqnames_header")
 
     # `rname` arrives from the C++ reader as a factor whose levels are the BAM
@@ -1907,6 +2468,11 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
         seqinfo = .bamscale_build_galignments_seqinfo(seqlevels, raw_df)
     )
     ga_args$elementMetadata <- .bamscale_subset_metadata(selected_df, idx, extra_names)
+    if ("which_label" %in% colnames(ga_args$elementMetadata)) {
+        ga_args$elementMetadata$which_label <- .bamscale_which_label_rle(
+            ga_args$elementMetadata$which_label, which_labels
+        )
+    }
     ga <- do.call(methods::new, ga_args)
 
     if (isTRUE(use.names) && "qname" %in% names(selected_df)) {
@@ -1918,7 +2484,9 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
 
 .bamscale_as_galignment_pairs <- function(selected_df, raw_df, use.names = FALSE,
                                           selected_names = names(selected_df),
-                                          mcol_names = character()) {
+                                          mcol_names = character(),
+                                          which_labels = character(),
+                                          strandMode = 1L) {
     required <- c("qname", "flag", "rname", "pos", "cigar", "strand", "mrnm", "mpos")
     if (!all(required %in% selected_names)) {
         stop(
@@ -1949,7 +2517,13 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
         selected_names = unique(c(
             "rname", "pos", "cigar", "strand", "flag", "mrnm", "mpos", mcol_names
         )),
-        row_index = idx_keep
+        row_index = idx_keep,
+        # The pairing below needs flag, mrnm and mpos whether or not the caller
+        # asked for them, so the intermediate carries them as metadata columns
+        # and makeGAlignmentPairs()'s own `use.mcols` keeps only the requested
+        # ones in the result.
+        mcol_names = unique(c("flag", "mrnm", "mpos", mcol_names)),
+        which_labels = which_labels
     )
     names(ga) <- as.character(selected_df$qname[idx_keep])
 
@@ -1957,7 +2531,7 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
         ga,
         use.names = isTRUE(use.names),
         use.mcols = mcol_names,
-        strandMode = 1L
+        strandMode = strandMode
     )
 
     # Order the pairs as readGAlignmentPairs() does, by the position of the
@@ -1969,5 +2543,22 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
         as.integer(GenomicAlignments::seqnames(f)),
         GenomicAlignments::start(f)
     )
-    pairs[o]
+    pairs <- pairs[o]
+
+    # Reordering the pairs reorders each mate's metadata columns, and a
+    # reordered Biostrings column keeps the whole shared pool behind it, so a
+    # `seq` or `qual` column would hold the right letters in an object that is
+    # not identical() to readGAlignmentPairs()'s. The mates are reached through
+    # the slots because GAlignmentPairs offers no setter for them; see
+    # .bamscale_compact_xvector().
+    for (side in c("first", "last")) {
+        mate <- methods::slot(pairs, side)
+        mc <- S4Vectors::mcols(mate)
+        if (ncol(mc) > 0L) {
+            for (cn in names(mc)) mc[[cn]] <- .bamscale_compact_xvector(mc[[cn]])
+            S4Vectors::mcols(mate) <- mc
+            methods::slot(pairs, side) <- mate
+        }
+    }
+    pairs
 }

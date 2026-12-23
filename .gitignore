@@ -80,3 +80,7 @@ scripts/manuscript_figs.R
 manuscript/
 inst/benchmarks/run_manuscript_final.sh
 Rplots.pdf
+
+# testthat failure artefacts, written when a test fails locally
+tests/testthat/_problems/
+tests/testthat/testthat-problems.rds

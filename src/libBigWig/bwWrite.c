@@ -114,7 +114,10 @@ int bwCreateHdr(bigWigFile_t *fp, int32_t maxZooms) {
 
     hdr->bufSize = 32768; //When the file is finalized this is reset if fp->writeBuffer->compressPsz is 0!
     hdr->minVal = DBL_MAX;
-    hdr->maxVal = DBL_MIN;
+    /* BAMSCALER FIX: DBL_MIN is the smallest positive normal double, not the
+       lowest one, so it is an upper bound for every negative value a bigWig
+       may hold. -DBL_MAX is the value this initialisation means. */
+    hdr->maxVal = -DBL_MAX;
     fp->hdr = hdr;
     fp->writeBuffer->blockSize = 64;
 
@@ -137,6 +140,42 @@ static int writeAtPos(void *ptr, size_t sz, size_t nmemb, size_t pos, FILE *fp) 
     return 0;
 }
 
+/* BAMSCALER FIX, part one of two. The chromosome B+ tree writeChromList()
+   builds below takes its keys in chromList_t order, which is the order the
+   caller supplied -- for BamScaleR, the order of the BAM header. A reader
+   descends that tree by comparing keys, so the tree is only searchable if its
+   keys are sorted by name.
+
+   Up to 32,767 contigs the tree is a single leaf and the kent/UCSC reader
+   scans it linearly, so an unsorted header happens to work. Above that a
+   non-leaf node appears, the reader starts comparing against its keys, and
+   lookups descend into the wrong leaf: the contig is reported absent and both
+   whole-file and ranged reads return nothing for it, with no error. A BAM
+   header above 32,767 references, and in no particular name order, is ordinary
+   -- a transcriptome alignment has a reference per transcript, a draft or
+   metagenome assembly a reference per scaffold.
+
+   Sorting the keys alone would be wrong, because the value stored beside each
+   key is the contig's index in the chromosome list, which is also the tid the
+   data blocks and the R-tree index are written with. So the keys are written
+   in sorted order while each one keeps its original index as its value: the
+   tree becomes searchable and nothing else in the file has to move.
+
+   Sorting with strcmp() matches how the reader compares: writeChromList()
+   NUL-pads every key to keySize bytes, so a byte comparison over the padded
+   keys and strcmp() over the strings order ASCII names the same way. */
+typedef struct { const char *name; uint32_t idx; } bsChromKey_t;
+
+static int bs_chrom_key_cmp(const void *a, const void *b) {
+    const bsChromKey_t *x = (const bsChromKey_t *)a;
+    const bsChromKey_t *y = (const bsChromKey_t *)b;
+    int c = strcmp(x->name, y->name);
+    if(c) return c;
+    /* Equal names are not valid in a BAM header, but keep the order stable
+       rather than leaving it to qsort if one ever reaches here. */
+    return (x->idx < y->idx) ? -1 : ((x->idx > y->idx) ? 1 : 0);
+}
+
 //We lose keySize bytes on error
 static int writeChromList(FILE *fp, chromList_t *cl) {
     uint16_t k;
@@ -148,10 +187,12 @@ static int writeChromList(FILE *fp, chromList_t *cl) {
     int64_t i64;
     char *chrom;
     size_t l;
+    bsChromKey_t *ord = NULL;   // BAMSCALER FIX, as above: keys in name order
+    int rv = 0;                 // BAMSCALER FIX: one exit, so neither buffer leaks
 
     if(cl->nKeys > 1073676289) {
         REprintf("[writeChromList] Error: Currently only 1,073,676,289 contigs are supported. If you really need more then please post a request on github.\n");
-        return 1;
+        { rv = 1; goto cleanup; }
     }
     nblocks = cl->nKeys/nperblock;
     nblocks += ((cl->nKeys % nperblock) > 0)?1:0;
@@ -162,37 +203,50 @@ static int writeChromList(FILE *fp, chromList_t *cl) {
     }
     l--; //We don't null terminate strings, because schiess mich tot
     chrom = calloc(keySize, sizeof(char));
+    if(!chrom) return 18;
+
+    /* BAMSCALER FIX, as above: the order the keys are written in, which is the
+       name order the reader's tree descent requires. Each entry keeps the
+       contig's own index, which is the tid the data blocks were written with
+       and is what this tree must still report. */
+    ord = malloc(sizeof(bsChromKey_t) * (size_t)cl->nKeys);
+    if(!ord) { free(chrom); { rv = 19; goto cleanup; } }
+    for(i64=0; i64<cl->nKeys; i64++) {
+        ord[i64].name = cl->chrom[i64];
+        ord[i64].idx = (uint32_t)i64;
+    }
+    qsort(ord, (size_t)cl->nKeys, sizeof(bsChromKey_t), bs_chrom_key_cmp);
 
     //Write the root node of a largely pointless tree
-    if(fwrite(&magic, sizeof(uint32_t), 1, fp) != 1) return 1;
-    if(fwrite(&nperblock, sizeof(uint32_t), 1, fp) != 1) return 2;
-    if(fwrite(&keySize, sizeof(uint32_t), 1, fp) != 1) return 3;
-    if(fwrite(&valSize, sizeof(uint32_t), 1, fp) != 1) return 4;
-    if(fwrite(&(cl->nKeys), sizeof(uint64_t), 1, fp) != 1) return 5;
+    if(fwrite(&magic, sizeof(uint32_t), 1, fp) != 1) { rv = 1; goto cleanup; }
+    if(fwrite(&nperblock, sizeof(uint32_t), 1, fp) != 1) { rv = 2; goto cleanup; }
+    if(fwrite(&keySize, sizeof(uint32_t), 1, fp) != 1) { rv = 3; goto cleanup; }
+    if(fwrite(&valSize, sizeof(uint32_t), 1, fp) != 1) { rv = 4; goto cleanup; }
+    if(fwrite(&(cl->nKeys), sizeof(uint64_t), 1, fp) != 1) { rv = 5; goto cleanup; }
 
     //Padding?
     i=0;
-    if(fwrite(&i, sizeof(uint64_t), 1, fp) != 1) return 6;
+    if(fwrite(&i, sizeof(uint64_t), 1, fp) != 1) { rv = 6; goto cleanup; }
 
     //Do we need a non-leaf node?
     if(nblocks > 1) {
         eight = 0;
-        if(fwrite(&eight, sizeof(uint8_t), 1, fp) != 1) return 7;
-        if(fwrite(&eight, sizeof(uint8_t), 1, fp) != 1) return 8; //padding
-        if(fwrite(&nblocks, sizeof(uint16_t), 1, fp) != 1) return 8;
+        if(fwrite(&eight, sizeof(uint8_t), 1, fp) != 1) { rv = 7; goto cleanup; }
+        if(fwrite(&eight, sizeof(uint8_t), 1, fp) != 1) { rv = 8; goto cleanup; } //padding
+        if(fwrite(&nblocks, sizeof(uint16_t), 1, fp) != 1) { rv = 8; goto cleanup; }
         nonLeafEnd = ftell(fp) + nperblock * (keySize + 8);
         leafSize = nperblock * (keySize + 8) + 4;
         for(i=0; i<nblocks; i++) { //Why yes, this is pointless
-            chrom = strncpy(chrom, cl->chrom[i * nperblock], keySize);
+            chrom = strncpy(chrom, ord[i * nperblock].name, keySize);  // BAMSCALER FIX
             nextLeaf = nonLeafEnd + i * leafSize;
-            if(fwrite(chrom, keySize, 1, fp) != 1) return 9;
-            if(fwrite(&nextLeaf, sizeof(uint64_t), 1, fp) != 1) return 10;
+            if(fwrite(chrom, keySize, 1, fp) != 1) { rv = 9; goto cleanup; }
+            if(fwrite(&nextLeaf, sizeof(uint64_t), 1, fp) != 1) { rv = 10; goto cleanup; }
         }
         for(i=0; i<keySize; i++) chrom[i] = '\0';
         nextLeaf = 0;
         for(i=nblocks; i<nperblock; i++) {
-            if(fwrite(chrom, keySize, 1, fp) != 1) return 9;
-            if(fwrite(&nextLeaf, sizeof(uint64_t), 1, fp) != 1) return 10;
+            if(fwrite(chrom, keySize, 1, fp) != 1) { rv = 9; goto cleanup; }
+            if(fwrite(&nextLeaf, sizeof(uint64_t), 1, fp) != 1) { rv = 10; goto cleanup; }
         }
     }
 
@@ -200,33 +254,44 @@ static int writeChromList(FILE *fp, chromList_t *cl) {
     nextLeaf = 0;
     for(i=0, j=0; i<nblocks; i++) {
         eight = 1;
-        if(fwrite(&eight, sizeof(uint8_t), 1, fp) != 1) return 11;
+        if(fwrite(&eight, sizeof(uint8_t), 1, fp) != 1) { rv = 11; goto cleanup; }
         eight = 0;
-        if(fwrite(&eight, sizeof(uint8_t), 1, fp) != 1) return 12;
+        if(fwrite(&eight, sizeof(uint8_t), 1, fp) != 1) { rv = 12; goto cleanup; }
         if(cl->nKeys - j < nperblock) {
             k = cl->nKeys - j;
-            if(fwrite(&k, sizeof(uint16_t), 1, fp) != 1) return 13;
+            if(fwrite(&k, sizeof(uint16_t), 1, fp) != 1) { rv = 13; goto cleanup; }
         } else {
-            if(fwrite(&nperblock, sizeof(uint16_t), 1, fp) != 1) return 13;
+            if(fwrite(&nperblock, sizeof(uint16_t), 1, fp) != 1) { rv = 13; goto cleanup; }
         }
         for(k=0; k<nperblock; k++) {
             if(j>=cl->nKeys) {
                 if(chrom[0]) {
                     for(l=0; l<keySize; l++) chrom[l] = '\0';
                 }
-                if(fwrite(chrom, keySize, 1, fp) != 1) return 15;
-                if(fwrite(&nextLeaf, sizeof(uint64_t), 1, fp) != 1) return 16;
+                if(fwrite(chrom, keySize, 1, fp) != 1) { rv = 15; goto cleanup; }
+                if(fwrite(&nextLeaf, sizeof(uint64_t), 1, fp) != 1) { rv = 16; goto cleanup; }
             } else {
-                chrom = strncpy(chrom, cl->chrom[j], keySize);
-                if(fwrite(chrom, keySize, 1, fp) != 1) return 15;
-                if(fwrite(&j, sizeof(uint32_t), 1, fp) != 1) return 16;
-                if(fwrite(&(cl->len[j++]), sizeof(uint32_t), 1, fp) != 1) return 17;
+                /* BAMSCALER FIX, as above: the key is taken in name order,
+                   and the value stays the contig's own index, so that the tid
+                   this tree reports still names the right data blocks. */
+                chrom = strncpy(chrom, ord[j].name, keySize);
+                if(fwrite(chrom, keySize, 1, fp) != 1) { rv = 15; goto cleanup; }
+                if(fwrite(&(ord[j].idx), sizeof(uint32_t), 1, fp) != 1) { rv = 16; goto cleanup; }
+                if(fwrite(&(cl->len[ord[j].idx]), sizeof(uint32_t), 1, fp) != 1) { rv = 17; goto cleanup; }
+                j++;
             }
         }
     }
 
+    rv = 0;
+
+cleanup:
+    /* BAMSCALER FIX: upstream returned straight out of each fwrite test, which
+       leaked the key buffer ("We lose keySize bytes on error", above) and
+       would now leak the sort order too. Both are released here instead. */
     free(chrom);
-    return 0;
+    free(ord);
+    return rv;
 }
 
 //returns 0 on success
@@ -501,8 +566,15 @@ static int flushBuffer(bigWigFile_t *fp) {
 }
 
 static void updateStats(bigWigFile_t *fp, uint32_t span, float val) {
+    /* BAMSCALER FIX: these were one `if ... else if`, so a value that lowered
+       the running minimum was never offered to the maximum test. The file's
+       highest value was therefore missed whenever it occurred only in the
+       first interval written -- which for a single-interval file left maxVal
+       at its initial DBL_MIN (2.2e-308), the number a genome browser then
+       autoscales the track to. The two tests are independent: the first value
+       of a file is both the minimum and the maximum so far. */
     if(val < fp->hdr->minVal) fp->hdr->minVal = val;
-    else if(val > fp->hdr->maxVal) fp->hdr->maxVal = val;
+    if(val > fp->hdr->maxVal) fp->hdr->maxVal = val;
     fp->hdr->nBasesCovered += span;
     fp->hdr->sumData += span*val;
     fp->hdr->sumSquared += span*pow(val,2);
@@ -1121,6 +1193,33 @@ uint32_t updateInterval(bigWigFile_t *fp, bwZoomBuffer_t *buffer, double *sum, d
     return rv;
 }
 
+/* BAMSCALER FIX, part one of two. updateInterval() above writes the running
+   sum and sum of squares into the record BEFORE the one it is starting, so the
+   last record of a zoom buffer never receives its own: the accumulators are
+   still pending when the buffer fills, and addIntervalValue() then zeroes them
+   as it allocates the next. The same happens to the final record of every zoom
+   level, whose accumulators nothing flushes at all.
+
+   Such a record carries a correct validCount and min/max with sumData and
+   sumSquares of zero -- a state no real data can produce -- so a zoomed-out
+   mean reads as 0 there. A buffer holds 1,023 usable records, so these sit at
+   indices 1023, 2046, ... and at the end of each level; a BAM small enough to
+   need one record per level has every zoom value wrong.
+
+   This writes the pending accumulators into the record they belong to. It is
+   called wherever the pending state would otherwise be discarded: as a buffer
+   is replaced, below, and once per level when the last interval has been fed.
+   Writing them again is harmless, since each write stores the same total. */
+static void bs_flush_zoom_sums(bwZoomBuffer_t *buffer, double *sum, double *sumsq) {
+    uint32_t last;
+    float *fp2;
+    if(!buffer || !buffer->p || buffer->l < 32) return;
+    fp2 = (float*) buffer->p;
+    last = buffer->l/32 - 1;
+    fp2[8*last+6] = *sum;
+    fp2[8*last+7] = *sumsq;
+}
+
 //Returns 0 on success
 int addIntervalValue(bigWigFile_t *fp, uint64_t *nEntries, double *sum, double *sumsq, bwZoomBuffer_t *buffer, uint32_t itemsPerSlot, uint32_t zoom, uint32_t tid, uint32_t start, uint32_t end, float value) {
     bwZoomBuffer_t *newBuffer = NULL;
@@ -1138,6 +1237,10 @@ int addIntervalValue(bigWigFile_t *fp, uint64_t *nEntries, double *sum, double *
             memcpy(newBuffer->p, (unsigned char*)buffer->p+buffer->l-32, 4);
             memcpy((unsigned char*)newBuffer->p+4, (unsigned char*)buffer->p + buffer->l-28, 4);
             ((uint32_t*) newBuffer->p)[2] = ((uint32_t*) newBuffer->p)[1] + zoom;
+            /* BAMSCALER FIX, as bs_flush_zoom_sums() above: the accumulators
+               still pending belong to the record this buffer ends with. They
+               were zeroed here without ever being written. */
+            bs_flush_zoom_sums(buffer, sum, sumsq);
             *sum = *sumsq = 0.0;
             rv = updateInterval(fp, newBuffer, sum, sumsq, zoom, tid, start, end, value);
             if(!rv) goto error;
@@ -1203,6 +1306,13 @@ int constructZoomLevels(bigWigFile_t *fp) {
 	}
 	bwIteratorDestroy(it);
       }
+    }
+
+    /* BAMSCALER FIX, as bs_flush_zoom_sums() above: every interval has now
+       been fed, so the accumulators still pending for each level belong to
+       that level's final record, which nothing else writes. */
+    for(k=0; k<fp->hdr->nLevels; k++) {
+        bs_flush_zoom_sums(fp->writeBuffer->lastZoomBuffer[k], sum+k, sumsq+k);
     }
 
     //Make an index for each zoom level

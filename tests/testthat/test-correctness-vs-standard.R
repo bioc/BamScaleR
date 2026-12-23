@@ -22,12 +22,14 @@
 # departure and the test encodes the documented behaviour rather than papering
 # over it; each such place says so.
 
-ALL_WHAT <- c("qname", "flag", "rname", "strand", "pos", "qwidth", "mapq",
-              "cigar", "mrnm", "mpos", "isize", "seq", "qual")
-
-# The four fields GAlignments keeps in its own slots. Asking for exactly these
-# leaves no metadata columns, which is readGAlignments()' default.
+# The four fields GAlignments keeps in its own slots. readGAlignments() returns
+# every field of `what` as a metadata column, these four included, so a
+# comparison must give both readers the same `what`: GA_CORE asks for four
+# metadata columns, and only an empty `what` asks for none.
 GA_CORE <- c("rname", "pos", "cigar", "strand")
+
+# readGAlignments()' own default `what`.
+GA_NONE <- character()
 
 # Every remaining scanBam field that GAlignments carries as a metadata column.
 # seq and qual are left out: they divert the read off the fast path, which the
@@ -40,34 +42,13 @@ TEST_THREADS <- c(1L, 4L)
 
 
 # --- comparison helpers -------------------------------------------------------
+# expect_scanbam_fields() is in helper-corpus.R: test-regression-fixes.R uses it
+# too.
 
-# bam_read(as = "scanBam") against scanBam(), field by field, so that a failure
-# names the field and the file rather than printing two whole lists.
-expect_scanbam_fields <- function(bam, what = ALL_WHAT, tag = character(),
-                                  param = NULL, threads = 1L,
-                                  label = basename(bam)) {
-    if (is.null(param)) {
-        param <- Rsamtools::ScanBamParam(what = what, tag = tag)
-    }
-    ref <- Rsamtools::scanBam(bam, param = param)
-    got <- BamScaleR::bam_read(bam, param = param, as = "scanBam",
-                               threads = threads)
-    expect_identical(length(got), length(ref),
-                     info = sprintf("%s: number of batches", label))
-    for (b in seq_along(ref)) {
-        for (fl in Rsamtools::bamWhat(param)) {
-            expect_identical(
-                got[[b]][[fl]], ref[[b]][[fl]],
-                info = sprintf("%s | batch %d | field %s | threads %d",
-                               label, b, fl, threads)
-            )
-        }
-        expect_identical(
-            got[[b]]$tag, ref[[b]]$tag,
-            info = sprintf("%s | batch %d | tags | threads %d", label, b, threads)
-        )
-    }
-    invisible(NULL)
+# readGAlignments() asked for exactly the fields BamScaleR was asked for.
+ref_galignments <- function(bam, what, ...) {
+    suppressWarnings(GenomicAlignments::readGAlignments(
+        bam, param = Rsamtools::ScanBamParam(what = what), ...))
 }
 
 # An order-independent description of a GAlignmentPairs object. ?bam_read
@@ -128,7 +109,7 @@ test_that("a CIGAR above 65,535 operations is read from the CG tag", {
         # wrong in the same way when the CIGAR is.
         expect_identical(
             BamScaleR::bam_read(bam, what = GA_CORE, as = "GAlignments"),
-            GenomicAlignments::readGAlignments(bam),
+            ref_galignments(bam, GA_CORE),
             info = nm
         )
         expect_identical(
@@ -374,23 +355,37 @@ test_that("GAlignments output is identical to readGAlignments for every BAM", {
     corpus <- bs_corpus()
     for (nm in names(corpus)) {
         bam <- corpus[[nm]]
+        # No `what`: the slots alone, which is readGAlignments()' default.
         expect_identical(
-            BamScaleR::bam_read(bam, what = GA_CORE, as = "GAlignments"),
+            BamScaleR::bam_read(bam, what = GA_NONE, as = "GAlignments"),
             suppressWarnings(GenomicAlignments::readGAlignments(bam)),
             info = sprintf("%s | no metadata columns", nm))
+        # The four slot fields are also metadata columns when `what` names
+        # them, as readGAlignments() returns them; BamScaleR dropped them.
+        expect_identical(
+            BamScaleR::bam_read(bam, what = GA_CORE, as = "GAlignments"),
+            ref_galignments(bam, GA_CORE),
+            info = sprintf("%s | slot fields as metadata columns", nm))
         # Every field that becomes a metadata column, not a subset: mpos and
         # isize were read without their NA conventions in the fast path while
         # a four-field subset passed.
         expect_identical(
             BamScaleR::bam_read(bam, what = GA_MCOLS, as = "GAlignments"),
-            suppressWarnings(GenomicAlignments::readGAlignments(
-                bam, param = Rsamtools::ScanBamParam(what = GA_MCOLS))),
+            ref_galignments(bam, GA_MCOLS),
             info = sprintf("%s | metadata columns", nm))
+        # Every field at once, in scanBamWhat() order and reversed: the
+        # metadata columns must come in the order they were asked for.
+        for (w in list(GA_MCOLS, rev(GA_MCOLS), c(GA_CORE, GA_MCOLS),
+                       rev(c(GA_CORE, GA_MCOLS)))) {
+            expect_identical(
+                BamScaleR::bam_read(bam, what = w, as = "GAlignments"),
+                ref_galignments(bam, w),
+                info = sprintf("%s | what = %s", nm, paste(w, collapse = ",")))
+        }
         expect_identical(
             BamScaleR::bam_read(bam, what = GA_CORE, as = "GAlignments",
                                 use.names = TRUE),
-            suppressWarnings(GenomicAlignments::readGAlignments(
-                bam, use.names = TRUE)),
+            ref_galignments(bam, GA_CORE, use.names = TRUE),
             info = sprintf("%s | use.names", nm))
     }
 })
@@ -424,11 +419,24 @@ test_that("compact seq and qual decode to what scanBam reports", {
         ref <- Rsamtools::scanBam(
             bam, param = Rsamtools::ScanBamParam(what = c("seq", "qual")))[[1]]
         for (md in c("data.frame", "DataFrame")) {
-            got <- BamScaleR::decode_seqqual_compact(
-                BamScaleR::bam_read(bam, what = c("qwidth", "seq", "qual"),
-                                    as = md, seqqual_mode = "compact"))
+            raw <- BamScaleR::bam_read(bam, what = c("qwidth", "seq", "qual"),
+                                       as = md, seqqual_mode = "compact")
+            expect_true("seq_width" %in% colnames(raw),
+                        info = sprintf("%s | %s | seq_width column", nm, md))
+            got <- BamScaleR::decode_seqqual_compact(raw)
             expect_identical(as.character(got$seq), as.character(ref$seq),
                              info = sprintf("%s | %s | seq", nm, md))
+            # The width must survive the frame operations users perform: an
+            # attribute did not, which silently returned NA for unmapped reads.
+            if (nrow(raw) > 0L) {
+                for (idx in list(seq_len(nrow(raw)), rev(seq_len(nrow(raw))),
+                                 seq_len(nrow(raw))[c(TRUE, FALSE)])) {
+                    sub <- BamScaleR::decode_seqqual_compact(raw[idx, ])
+                    expect_identical(as.character(sub$seq),
+                                     as.character(ref$seq)[idx],
+                                     info = sprintf("%s | %s | subset seq", nm, md))
+                }
+            }
             # decode_compact_qual() reports a missing quality as "*", where
             # scanBam() returns a run of 0xFF bytes; compare the rest.
             got_qual <- as.character(got$qual)
@@ -449,8 +457,8 @@ test_that("compact seq decodes an unmapped record and a record without SEQ", {
         bam <- corpus[[nm]]
         x <- BamScaleR::bam_read(bam, what = c("qwidth", "seq"),
                                  as = "data.frame", seqqual_mode = "compact")
-        expect_false(is.null(attr(x$seq, "stored_width")),
-                     info = sprintf("%s | stored_width attached", nm))
+        expect_true("seq_width" %in% names(x),
+                    info = sprintf("%s | seq_width column present", nm))
         expect_identical(
             as.character(BamScaleR::decode_seqqual_compact(x)$seq),
             as.character(Rsamtools::scanBam(
@@ -462,8 +470,8 @@ test_that("compact seq decodes an unmapped record and a record without SEQ", {
 test_that("GAlignmentPairs holds the same pairs as readGAlignmentPairs", {
     corpus <- bs_corpus()
     for (nm in names(corpus)) {
-        ref <- suppressWarnings(
-            GenomicAlignments::readGAlignmentPairs(corpus[[nm]]))
+        ref <- suppressWarnings(GenomicAlignments::readGAlignmentPairs(
+            corpus[[nm]], param = Rsamtools::ScanBamParam(what = GA_CORE)))
         got <- suppressWarnings(
             BamScaleR::bam_read(corpus[[nm]], what = GA_CORE,
                                 as = "GAlignmentPairs"))
@@ -575,7 +583,7 @@ test_that("randomised records match scanBam, over several seeds", {
                               label = sprintf("random seed %d", seed))
         expect_identical(
             BamScaleR::bam_read(bam, what = GA_CORE, as = "GAlignments"),
-            suppressWarnings(GenomicAlignments::readGAlignments(bam)),
+            ref_galignments(bam, GA_CORE),
             info = sprintf("random seed %d | GAlignments", seed))
         expect_identical(
             BamScaleR::bam_coverage(bam), bs_reference_coverage(bam),

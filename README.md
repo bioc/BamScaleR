@@ -21,7 +21,7 @@
 - **Familiar interface**: the same objects, `ScanBamParam` filtering (`flag`, `mapqFilter`, `which`) and `BiocParallel` model; see *Current limitations* for the differences
 - **In-reader aggregation**: `fragment_sizes()`, `mapq_dist()`, `bam_coverage()`, and single-pass `bam_coverage_bigwig()` fold the computation inside the reader — results identical to the standard route, without materialising per-read objects
 - **Two parallel axes**: OpenMP `threads` *within* a file, `BiocParallel` *across* files
-- **Verified correct**: output is checked against the standard tools with `identical()`
+- **Verified correct**: the test suite compares each result with `Rsamtools` or `GenomicAlignments` on the same file with the same settings, using `identical()`, over a corpus that covers the format's corners and over the argument combinations rather than a sample of them; `?bam_read` lists the few places where the output differs by design and says why
 
 > **A note on the name.** This package was formerly called **BamScale** and was renamed to BamScaleR to avoid confusion with [BAMscale](https://github.com/ncbi/BAMscale) (Pongor *et al.*, *Epigenetics & Chromatin* 2020), an unrelated NCBI command-line tool that generates normalised coverage tracks and quantifies peaks. The R suffix marks this as the R/Bioconductor implementation; the two projects are not related.
 
@@ -167,7 +167,9 @@ decoded <- decode_seqqual_compact(sq_compact)
 
 ## Current limitations
 
-- `param$which` is implemented as sequential filtering, not indexed random-access jumps. As in `Rsamtools`, an alignment is kept when it overlaps a range, but one that overlaps several ranges is returned once (under the first), records come in file order, and unmapped records are not returned. With `as = "GAlignmentPairs"`, only pairs with both mates in the ranges are returned.
+- `param$which` is implemented as sequential filtering, not indexed random-access jumps. As in `Rsamtools`, an alignment is kept when it overlaps a range, and a record that is unmapped but stored at a reference position is selected on that position and returned, as `scanBam()` returns it; unlike `Rsamtools`, one that overlaps several ranges is returned once (under the first) and records come in file order rather than grouped by range.
+- With `as = "GAlignmentPairs"` and a `which`, only pairs with both mates in the ranges are returned, each once. `readGAlignmentPairs()` opens the file with `asMates = TRUE`, so htslib fetches the mate of every selected record even when it lies outside the ranges, and assembles the pairs one range at a time; on `ex1.bam` restricted to `seq1:1-1000` it returns 493 pairs against this reader's 381. Use `readGAlignmentPairs()` where the rescued mates matter. This is the one place where output differs from `GenomicAlignments` on ordinary data.
+- The file must be seekable, because one file's BGZF blocks are read across threads: a named pipe or a process substitution such as `<(samtools view -b in.bam)` is refused, where `scanBam()` streams it.
 - `ScanBamParam` settings `tagFilter`, `simpleCigar` and `reverseComplement` are not supported; setting them gives a warning.
 - `seqqual_mode = "compact"` is optimization-oriented and not intended for strict cross-package output equivalence.
 - `GAlignments` / `GAlignmentPairs` outputs exclude unmapped records by design.

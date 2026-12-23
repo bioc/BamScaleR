@@ -1,3 +1,329 @@
+# BamScaleR 0.99.8
+
+This release is the result of enumerating the package's argument surface rather
+than sampling it: every `what` field against every output mode, every tag type
+at every offset in a record, every flag bit in both polarities, `which` ranges
+against the records a range can select, and BAM headers and records damaged in
+each of the ways the format allows. A second sweep then took the axes the first
+had left alone -- parallelism across files, what counts as a file argument,
+compound `param` settings, the bigWig writer's own arguments, `GAlignmentPairs`
+in depth, the decoders called as functions, the summaries under a `param`, and
+the metadata a value comparison does not see. Each defect below was found that
+way, and each has a named regression test in
+`tests/testthat/test-regression-fixes.R`.
+
+## Bug fixes
+
+A fourth defect in ompBAM 1.16.0, of the same kind as the three corrected in
+0.99.7 -- a wrong answer with no error and no warning:
+
+* A tag stored as a signed byte (`c`), which is how htslib stores a small
+  integer, was read from the wrong place in any record over about 55 bases:
+  `pbam1_t::tagVal_c()` holds the offset of the value in an `int8_t`, where
+  every other type's getter holds it in a `uint32_t`, so the offset wrapped and
+  the function returned whichever byte it then landed on. bowtie2 writes its
+  alignment scores `AS` and `XS` as `c` for the usual magnitudes, so both were
+  wrong for every read of ordinary length. BamScaleR now computes the address
+  itself from `pbam1_t::p_tagVal()`, so no part of ompBAM had to be replaced.
+
+Reading a damaged or unusual BAM. Each of these crashed the session, ran
+without end, or returned records assembled from the wrong bytes:
+
+* A header declaring more reference sequences, or a longer header text, than
+  the file holds is now an error naming the file. A `l_text` of `0xFFFFFFF0`
+  read off the end of the decompression buffer (`SIGSEGV`); an `n_ref` of
+  `0xFFFFFFFF` allocated a name per declared sequence until the machine was out
+  of memory (no end, past 6.7 GB resident); a header truncated inside the
+  reference list returned no records and invented the missing names.
+* A reference name of up to the 1,000 characters SAM allows no longer
+  overflows a fixed buffer in the header reader, which aborted the session
+  (`SIGABRT`).
+* A header with a repeated `@SQ` `SN`, or a reference longer than
+  `.Machine$integer.max`, is now an error naming the file and the reference.
+* A record naming a reference the header does not declare, or carrying an empty
+  read name, is now an error. The first was read as mapped, giving `NA` `rname`
+  and `pos` beside a real `strand`, `mapq` and `cigar` -- a row `scanBam()`
+  never produces -- while the `GAlignments` path dropped it, so the two
+  disagreed on how many records the file holds. The second had every field
+  after the name read one byte early, which produced a CIGAR of `"167773878?"`
+  and a `GAlignments` whose end preceded its start.
+* A BAM whose header declares no reference sequence, which is what an aligner
+  writes for a read set in which nothing aligned, is now read. ompBAM rejected
+  such a header, so the file could not be read at all. `bam_coverage()` returns
+  an empty `RleList` for it, `mapq_dist()` and `fragment_sizes()` return no
+  row, and `bam_coverage_bigwig()` is an error, since a bigWig declares its
+  references in its header.
+* A BAM with no BGZF end-of-file block, the mark of a truncated transfer, is
+  now read as far as it goes with a warning naming the file, as `samtools` and
+  `scanBam()` read it; it was a fatal error that returned nothing. The code
+  that reported it also left the file descriptor open.
+
+Fields, tags and filters, against `Rsamtools::scanBam()` and
+`GenomicAlignments::readGAlignments()`:
+
+* A `which` range now selects a record that is unmapped but stored at a
+  reference position -- what a writer does with the unmapped mate of a mapped
+  read. The interval test used the position the record reports, which is `NA`
+  for such a record, so all of them were dropped: 17 of the 727 records that
+  `samtools view -c` counts in Rsamtools' `ex1.bam` over `seq1:1-800`.
+  `bam_count()` applied the same test. The note in `?bam_read` that said such
+  records are not returned is corrected.
+* The columns of `as = "scanBam"`, `"data.frame"` and `"DataFrame"` output now
+  come in `Rsamtools::scanBamWhat()` order however `what` listed them, as
+  `scanBam()` returns them. They followed the order of the request, so a result
+  could not be bound to or compared with one from `scanBam()` without
+  reordering, and a caller reading a field by position got a different one.
+* A `GAlignments` or `GAlignmentPairs` result now carries every field of `what`
+  as a metadata column, `rname`, `strand`, `pos` and `cigar` included, as
+  `readGAlignments()` returns them for the same `what`. The four that also fill
+  slots were dropped.
+* A tag that no record carries is now a logical column of `NA`, as
+  `readGAlignments()` returns it, rather than a character column: a tag's type
+  no longer depends on whether the file happens to carry it.
+* A tag asked for more than once is now returned once per request in
+  `as = "scanBam"` output, as `scanBam()` returns it; `unique()` was applied to
+  the request, so the result came back one element short of `bamTag(param)`.
+* A `tag` name that is not two characters is now an error, as it is in
+  `Rsamtools::ScanBamParam()`.
+* Flag filtering now reads the filter's `keep0`/`keep1` masks as integers. They
+  were read back through the named logical form, which cannot express a bit
+  that is forbidden both set and clear, so a mask built by hand could be read
+  as its opposite; a mask no record can satisfy now selects nothing, as in
+  `scanBam()`.
+* The compact `seq` decoder now gives `-` for SAM's "same as reference" base
+  (`=` in the file, nt16 code 0), as `scanBam()` does and as the compatible
+  mode already did.
+* `seq` and `qual` in a result with more than one `which` range, and in a
+  `GAlignments` result, now hold only the records returned. Each was a subset
+  view of the whole file's pool, so a batch was not `identical()` to
+  `scanBam()`'s even where every letter agreed.
+* `groupid` and `mate_status`, the two `scanBamWhat()` fields that are products
+  of `Rsamtools`' own mate pairing rather than of the records, are now dropped
+  with a warning instead of being returned as `NA`, so the whole of
+  `scanBamWhat()` can be passed as `what`.
+* An explicitly empty `what` with no `tag` now warns before this reader's
+  default fields are read; it read them without saying so. `scanBam()` warns
+  and returns nothing.
+* A `Rsamtools::BamFile` or `BamFileList` carrying a `yieldSize` now warns that
+  it is ignored. BamScaleR reads each file in one pass, so a `yieldSize` call
+  that looked as though it had worked returned the whole file.
+
+The vendored libBigWig writer, in `src/libBigWig/bwWrite.c`. Each fix is marked
+`BAMSCALER FIX` at the point of the change:
+
+* The whole-file maximum was wrong whenever the highest value occurred only in
+  the first interval written: the running minimum and maximum were updated in
+  one `if`/`else if`, so a value that lowered the minimum was never offered to
+  the maximum test. A file with a single interval reported `DBL_MIN`
+  (2.2e-308), the initial value, which is the number a genome browser then
+  autoscales the track to; the initial maximum is now `-DBL_MAX`.
+* A zoom record's sum and sum-of-squares were written only when the next record
+  replaced it, so the last record of every zoom buffer kept zeros. A mean read
+  from a zoom level came back 0.
+* The chromosome B+ tree's keys are now sorted by name, as a reader that
+  binary-descends the tree requires, while each key keeps its own reference id.
+  They were written in the BAM header's order, which is the aligner's. The tree
+  holds at most 32,767 keys per node, so a file with more references than that
+  gains a level and the order starts to matter: with names in descending order,
+  a reader found 1 of 6 probe contigs. Files of up to 65,535 references are now
+  read back whole.
+* `writeChromList()` leaked its key buffer on every error path; its 25 early
+  returns now run one cleanup.
+
+A bigWig of a BAM with no covered base -- an empty BAM, one whose records are
+all unmapped, or a `param` that removed every record -- was written without a
+data block, and so without an R-tree index, while reporting success. No
+kent-derived reader will open such a file ("not a chromosome id r-tree index
+file"), `rtracklayer::import()` included. One zero-valued interval now gives it
+an index, and it imports as all-zero coverage, which is what
+`rtracklayer::export.bw(bam_coverage(file), out)` writes for the same input.
+
+Two further defects of this package's own:
+
+* A request for every column took a shortcut that returned the raw frame as it
+  stood, so four of the reader's own attributes reached the caller --
+  `seqnames_header`, `seqlengths_header`, `tag_na_sentinel`, and `bam_file`,
+  the absolute path of the BAM.
+* `fragment_sizes()` allocated its histogram per thread before reading any
+  record, so `max_fragment = 1e8` over 4 threads asked for 3.7 GB without
+  saying so. `max_fragment` is now checked, and a histogram over 1 GiB is an
+  error naming the figure. `decode_compact_seq()` rejects a non-numeric
+  `qwidth` rather than returning nonsense.
+
+Output that differed from the standard readers, or that differed between this
+package's own entry points:
+
+* `which_label` is now a factor `Rle` for `as = "GAlignments"` and
+  `as = "GAlignmentPairs"`, as `readGAlignments()` returns it, with every range
+  label as a level in range order. It was a plain character metadata column, so
+  `identical()` against `readGAlignments()` failed on the column's class alone
+  even though every label agreed. The frame-shaped outputs keep a character
+  column, which is what a `data.frame` holds.
+* `as = "scanBam"` now returns `which_label` when `with.which_label = TRUE`.
+  The four other output modes added it; the `scanBam` branch never passed the
+  argument on, so the column it had already read was dropped before emission,
+  with no warning.
+* `bam_read()` gained `strandMode`, which `as = "GAlignmentPairs"` passes to
+  `GenomicAlignments::makeGAlignmentPairs()`. It was hardcoded to `1`, so the
+  other two conventions `readGAlignmentPairs()` accepts could only be had by
+  assigning `strandMode()` after the fact.
+* A `param` flag filter that contradicts the output mode is now an error naming
+  the bit, where `readGAlignments()` and `readGAlignmentPairs()` report "BAM
+  flag filters to combine are incompatible". `as = "GAlignments"` cannot hold an
+  unmapped record and `as = "GAlignmentPairs"` cannot hold an unpaired one or
+  one whose mate is unmapped, and the exclusion was applied without ever being
+  reconciled against the caller's flag, so "your filter asks for records this
+  mode cannot hold" and "the file has none of those reads" were
+  indistinguishable: both returned a silent length-0 object.
+
+Parallelism across files:
+
+* A `BPPARAM` that resolves to a single worker -- `SerialParam()`,
+  `MulticoreParam(1)`, or any param `auto_threads` capped to one worker -- now
+  goes through `bplapply()` rather than `lapply()`. The short-circuit silently
+  dropped BiocParallel's error contract: `BiocParallel::bptry()` returned
+  nothing and `stop.on.error = FALSE` was inert, so one damaged file threw away
+  every other file's result, while the identical call with two workers recovered
+  them. `BPPARAM = NULL` remains the one documented serial path. This made
+  `auto_threads = TRUE` change failure semantics, not just the thread/worker
+  split, on any core budget where `threads >= cores`.
+
+The bigWig writer's arguments:
+
+* `n_zooms`, `compress_level`, `parallel` and `verbose` are now checked, as
+  `threads` in the same signature already was. They reached C++ as plain ints
+  with no validation, and `NA_INTEGER` is `INT_MIN`, so `NA` for either logical
+  was taken as `TRUE` and an out-of-range compression level was silently
+  discarded -- `compress_level` of `0`, `10`, `42` or `NA` all wrote
+  byte-for-byte the default.
+* `n_zooms` is now capped at 1,024. The bigWig header reserves 24 bytes for
+  every level asked for, and `writeZoomLevels()` records only the levels the
+  data can fill without reclaiming the rest, so an unbounded value padded the
+  file: `n_zooms = 65535` turned a 626-byte track into 1.57 MB of mostly zeros,
+  while 65536 -- above libBigWig's own cap, and so remapped to 10 -- gave the
+  small file back.
+* `outfile` may no longer be an index of an input BAM. The guard compared it
+  against the input BAM paths only, so `paste0(bam, ".bai")` for
+  `paste0(bam, ".bw")` silently overwrote a 208-byte index with a bigWig: the
+  BAM still read, and every indexed query stopped working.
+* `bam_coverage_bigwig()` returns a character vector for any number of files.
+  Multi-file input returned a list of length-1 character vectors, so
+  `file.exists()` on the function's own return value was an error for two files
+  and worked for one.
+
+What counts as a file argument:
+
+* An empty `BamFileList` is refused, as `character(0)` already was. The
+  character branch's length check had no counterpart in the `BamFileList`
+  branch, so the same "no files" input errored from one container and returned
+  a silent empty list from the other.
+* A partially named input keeps the names given and fills the rest with the
+  basename. A character vector kept the empty name, leaving an element that
+  could not be reached by name, and a `BamFileList` discarded every name as
+  soon as one was empty.
+* A relative path whose first component looks like a Windows drive, such as
+  `p:q.bam`, is made absolute on a POSIX filesystem, where it is an ordinary
+  relative filename. The drive-letter branch of the regex classified it as
+  absolute, so a worker running in another directory was handed a path it could
+  not open -- the one thing the function exists to prevent.
+
+The compact decoders, called as functions:
+
+* `decode_compact_seq()` no longer overflows on `qwidth = .Machine$integer.max`.
+  `(width + 1) / 2` is signed-integer overflow there: the byte count came out
+  negative, the length guard passed, a 2 GB string was allocated, the decode
+  loop ran zero times, and `Rf_mkCharLen()` failed about a minute later with an
+  empty message, where every neighbouring width errored at once.
+* `decode_compact_seq()` now requires exactly the `ceiling(qwidth / 2)` bytes
+  the width calls for. A width smaller than the bytes stored returned a silent
+  prefix -- the only input in the whole surface that gave unflagged
+  wrong-length output -- so a frame whose `seq` and `seq_width` columns had been
+  paired up wrongly decoded to truncated reads instead of failing.
+* `decode_compact_seq()` checks that an element is `raw` whatever its width. The
+  zero-width shortcut returned `""` before the type check, so a malformed list
+  was only partly diagnosed: `list("x", "y")` with widths `c(0L, 4L)` reported
+  the second element and silently accepted the first.
+
+## Testing
+
+* New `tests/testthat/test-regression-fixes.R`, with
+  `tests/testthat/helper-damaged.R` and `tests/testthat/helper-bigwig.R`: one
+  test per defect above. As in `test-correctness-vs-standard.R`, the expected
+  value is whatever `Rsamtools` or `GenomicAlignments` returns for the same file
+  and the same settings wherever a reference exists.
+* The two documented departures that a reader is most likely to be caught by --
+  `as = "GAlignmentPairs"` under a `which`, and a non-seekable input -- are
+  pinned by tests of their own, with the numbers quoted in `?bam_read`, so that
+  changing either behaviour fails a test rather than leaving the documentation
+  behind.
+* The damaged BAMs are built by reading a valid BAM's uncompressed byte stream,
+  patching one field and recompressing with `Rsamtools::bgzip()`, so the suite
+  still needs no external program.
+* `helper-bigwig.R` reads a bigWig's own header -- its magic, its index offset
+  and magic, its block count and its whole-file summary -- since several of the
+  writer's defects were in the header and the index rather than in the
+  intervals.
+* `test-correctness-vs-standard.R` now compares `GAlignments` output over four
+  further `what` orderings per file, and gives `readGAlignments()` the same
+  `what` BamScaleR was given: several of its comparisons had asked the two
+  readers for different fields, which is what hid the metadata-column defect
+  above.
+
+## Documentation
+
+* `?bam_read` states: that `which` returns a record stored at a position
+  whether or not it is mapped; that the scan-shaped outputs report fields in
+  `scanBamWhat()` order while `GAlignments` metadata columns keep the order
+  they were asked in; that every field of `what` becomes a metadata column;
+  that `groupid` and `mate_status` are dropped; what the default `what` is and
+  how it differs from `scanBam()`'s; that a tag name must be two characters and
+  that a repeated tag is returned repeatedly; that an absent tag is a logical
+  column; that a `yieldSize` is ignored; that a BAM with no `@SQ` line is read;
+  what is reported for a damaged header or record and for a missing
+  end-of-file block; which damage is not detected; that the compact decoder
+  gives `-` for the `=` base; and why a `GAlignmentPairs` result carrying `seq`
+  may not be `identical()` to `readGAlignmentPairs()`' while agreeing on every
+  value.
+* `?bam_read` records that a length-1 input returns one object rather than a
+  list of one, where `scanBam()` returns a list.
+* `?fragment_sizes` states how much memory `max_fragment` asks for.
+* `?bam_read` now quantifies the `as = "GAlignmentPairs"` departure under a
+  `which` and names its mechanism: `readGAlignmentPairs()` opens the file with
+  `asMates = TRUE`, so htslib fetches the mate of every selected record even
+  when that mate lies outside the ranges, and assembles the pairs one range at
+  a time, returning a pair once per range that selected either mate. On
+  `ex1.bam` restricted to `seq1:1-1000` it returns 493 pairs against this
+  reader's 381. Mate rescue is not implemented here; the documentation now says
+  so with the figures and points at `readGAlignmentPairs()` for work that needs
+  it.
+* `?bam_read` states that the file must be seekable, so a FIFO or a process
+  substitution is refused, where `scanBam()` streams it.
+* `?bam_read` states that `with.which_label` is ignored without a `which`,
+  which matches this function's documented wording;
+  `readGAlignments()` warns that it is ignored and then fails anyway, which is a
+  defect in `GenomicAlignments:::.bindExtraData` rather than a difference worth
+  copying.
+* `?decode_seqqual_compact` states that it is a decoder and not a normaliser: a
+  frame holding no compact column, and one already decoded, are both errors
+  rather than no-ops, so it is not idempotent.
+* `?bam_coverage_bigwig` documents the argument checks, the `n_zooms` cap and
+  the reason for it, that `outfile` may not be an index of an input BAM, and
+  that the return value is a character vector.
+
+## Known differences from the standard readers
+
+* `as = "GAlignmentPairs"` with `param$which` returns only pairs with both
+  mates in the ranges, each once. See the `?bam_read` note above for the
+  mechanism and the figures. This is the one place where output still differs
+  from `GenomicAlignments` on ordinary data; everything else this release
+  touched now agrees under `identical()`.
+* `rtracklayer::export.bw()` 1.72.0 writes a `totalSummary` whose `validCount`
+  exceeds the chromosome length and whose `sumData` exceeds the true total
+  signal (152,424 covered bases on a 100,000-base chromosome; 166,895 against a
+  true 156,016). BamScaleR's own figures match its coverage exactly in every
+  combination tested, so the whole-file summary cannot be compared field for
+  field between the two writers. The defect is in `rtracklayer`.
+
 # BamScaleR 0.99.7
 
 ## Bug fixes
