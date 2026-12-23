@@ -683,19 +683,23 @@ test_that("a BPPARAM resolving to one worker still goes through bplapply", {
     files <- c(corpus$two_blocks, damaged[["record_bad_refid"]], corpus$ops)
     names(files) <- basename(files)
     shape <- function(r) unname(vapply(r, function(z) class(z)[1L], character(1)))
+    want <- c("data.frame", "remote_error", "data.frame")
 
-    params <- list(
-        SerialParam = BiocParallel::SerialParam(stop.on.error = FALSE),
-        MulticoreParam1 = BiocParallel::MulticoreParam(1, stop.on.error = FALSE),
-        MulticoreParam2 = BiocParallel::MulticoreParam(2, stop.on.error = FALSE)
-    )
-    for (nm in names(params)) {
-        got <- BiocParallel::bptry(
-            BamScaleR::bam_count(files, BPPARAM = params[[nm]])
-        )
-        expect_identical(shape(got),
-                         c("data.frame", "remote_error", "data.frame"),
-                         info = nm)
+    # SerialParam is one worker by definition and works on every platform, so
+    # the defect this test exists for is checked everywhere.
+    got <- BiocParallel::bptry(BamScaleR::bam_count(
+        files, BPPARAM = BiocParallel::SerialParam(stop.on.error = FALSE)
+    ))
+    expect_identical(shape(got), want, info = "SerialParam")
+
+    # MulticoreParam has no forking on Windows, where it degrades to a serial
+    # param; the fork tests in test-bamscale.R skip there for the same reason.
+    skip_on_os("windows")
+    for (n in c(1L, 2L)) {
+        got <- BiocParallel::bptry(BamScaleR::bam_count(
+            files, BPPARAM = BiocParallel::MulticoreParam(n, stop.on.error = FALSE)
+        ))
+        expect_identical(shape(got), want, info = sprintf("MulticoreParam(%d)", n))
     }
 
     # The same holds when auto_threads is what collapses the worker count: the
@@ -705,8 +709,7 @@ test_that("a BPPARAM resolving to one worker still goes through bplapply", {
         BPPARAM = BiocParallel::MulticoreParam(2, stop.on.error = FALSE),
         threads = 1024L, auto_threads = TRUE
     ))
-    expect_identical(shape(got), c("data.frame", "remote_error", "data.frame"),
-                     info = "auto_threads collapse")
+    expect_identical(shape(got), want, info = "auto_threads collapse")
 })
 
 
@@ -939,7 +942,22 @@ test_that("bigWig arguments reject NA and out-of-range values", {
         o <- tempfile(fileext = ".bw")
         BamScaleR::bam_coverage_bigwig(corpus$random, o, n_zooms = nz)
         expect_lt(file.size(o), 100000)
-        expect_s4_class(rtracklayer::import.bw(o), "GRanges")
+    }
+})
+
+test_that("a bigWig written at any legal n_zooms imports back", {
+    # rtracklayer's bigWig reader goes through the UCSC udc layer and is
+    # unsupported on Windows, so the import half of the n_zooms check lives in
+    # its own test; the argument validation above runs everywhere.
+    skip_on_os("windows")
+    skip_if_not_installed("rtracklayer")
+    corpus <- bs_corpus()
+    for (nz in c(0L, 1L, 10L, 1024L)) {
+        o <- tempfile(fileext = ".bw")
+        BamScaleR::bam_coverage_bigwig(corpus$random, o, n_zooms = nz)
+        imported <- rtracklayer::import.bw(o)
+        expect_s4_class(imported, "GRanges")
+        expect_gt(length(imported), 0L)
     }
 })
 
