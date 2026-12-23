@@ -4,17 +4,24 @@
 \alias{decode_compact_seq}
 \title{Decode compact BamScaleR sequence output}
 \usage{
-decode_compact_seq(seq, qwidth)
+decode_compact_seq(seq, qwidth = attr(seq, "stored_width"))
 }
 \arguments{
 \item{seq}{A list (or list-column) of \code{raw} vectors produced by compact
 BamScaleR sequence extraction.}
 
-\item{qwidth}{Integer vector of read widths. This is required because compact
-sequence bytes use BAM's 4-bit packed encoding (two bases per byte).}
+\item{qwidth}{Integer vector giving the number of bases stored in each
+record. This is needed because compact sequence bytes use BAM's 4-bit
+packed encoding (two bases per byte), so the number of bytes leaves the
+width of an odd-length read ambiguous. It defaults to \code{seq}'s
+\code{stored_width} attribute, which \code{bam_read()} attaches to the compact
+column. Note that the \code{qwidth} \emph{field} of \code{bam_read()} is the query span
+of the CIGAR, which is not the stored number of bases for an unmapped
+record (\code{NA}) or for one whose \code{SEQ} is \code{"*"}.}
 }
 \value{
-A character vector containing decoded sequence strings.
+A character vector containing decoded sequence strings. An entry
+whose width is \code{NA} decodes to \code{NA}.
 }
 \description{
 Decodes \code{seq} values returned by \code{bam_read(..., seqqual_mode = "compact")}

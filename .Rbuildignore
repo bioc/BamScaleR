@@ -18,6 +18,7 @@
 ^docs$
 ^pkgdown$
 ^manuscript$
+^presentation$
 ^benchmark_results$
 ^Rplots\.pdf$
 ^.*\.log$

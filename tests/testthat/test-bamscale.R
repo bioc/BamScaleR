@@ -688,9 +688,11 @@ test_that("compact decode helpers validate malformed inputs", {
     "`qual` must be a list of raw vectors"
   )
 
+  # A compact `seq` column from bam_read() carries the stored read length as
+  # its `stored_width` attribute; a column without it needs a `qwidth` column.
   expect_error(
     decode_seqqual_compact(data.frame(seq = I(list(as.raw(c(0x12)))))),
-    "requires a `qwidth` column"
+    "requires a `stored_width` attribute or a `qwidth` column"
   )
 })
 
@@ -876,9 +878,14 @@ test_that("a cap on an unstarted SnowParam keeps one result per file", {
 # --- GAlignments fast path: validity ------------------------------------------
 
 # Small synthetic BAM: `records` (SAM lines, positions >= 2) preceded by
-# in-bounds filler reads at position 1. The filler makes the alignments span
-# more than the header's BGZF block; ompBAM 1.16.0 returns no records for a BAM
-# whose alignments all share the header's block.
+# in-bounds filler reads at position 1.
+#
+# The filler was introduced to work around an ompBAM defect: a BAM whose
+# alignments all fit in one BGZF block returned no records. That defect is
+# fixed (src/ompbam_patch.hpp), and
+# test-correctness-vs-standard.R now tests the one-record case directly. The
+# filler is kept because some tests below use it as their content -- notably
+# the single-end records of `.make_test_bam(character())`.
 .make_test_bam <- function(records, seqlen = 100L, n_filler = 3000L) {
   filler <- sprintf("f%d\t0\tchr1\t1\t60\t10M\t*\t0\t0\t*\t*", seq_len(n_filler))
   sam <- tempfile(fileext = ".sam")

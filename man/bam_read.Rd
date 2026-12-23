@@ -61,9 +61,12 @@ cannot print them,
 extraction. In compact mode, \code{seq} is returned as one \code{raw} vector per read
 containing BAM-native packed sequence bytes (two bases per byte), and
 \code{qual} is returned as one \code{raw} vector per read containing per-base Phred
-bytes. These are not plain character strings. \code{qwidth} is needed to decode
-compact \code{seq} back to base letters, and \code{qual} values of \code{255} correspond to
-missing quality values. This mode is currently supported for
+bytes. These are not plain character strings, and \code{qual} values of \code{255}
+correspond to missing quality values. The compact \code{seq} column carries the
+number of bases stored in each record as its \code{stored_width} attribute,
+which \code{decode_compact_seq()} and \code{decode_seqqual_compact()} use to decode
+the bytes back to base letters; the \code{qwidth} field is not that number, as
+it is the query span of the CIGAR. This mode is currently supported for
 \code{as = "data.frame"} or \code{as = "DataFrame"}.
 }}
 
@@ -146,8 +149,22 @@ Compatibility notes:
 \itemize{
 \item \code{rname}, \code{mrnm}, and \code{strand} are returned as \code{factor} columns, matching
 \code{Rsamtools::scanBam()}. \code{rname}/\code{mrnm} levels are the BAM header reference
-names; unmapped or unset references are \code{NA} (not \code{"*"}). \code{strand} has
-levels \code{c("+", "-", "*")}.
+names, and are \code{NA} when the record stores no reference (not \code{"*"}); a
+record that is itself unmapped still reports the reference it is stored
+on, as \code{scanBam()} does. \code{strand} has levels \code{c("+", "-", "*")}.
+\item The fields \code{scanBam()} reports as \code{NA} for an incompletely mapped record
+are \code{NA} here too: \code{strand}, \code{pos}, \code{qwidth}, \code{mapq} and \code{cigar} when the
+record is unmapped; \code{mpos} when its mate is unmapped; and \code{isize} when
+either is unmapped.
+\item \code{qwidth} is the number of query bases the CIGAR accounts for, as in
+\code{scanBam()}, which is not the stored read length for a record whose \code{SEQ}
+is \code{"*"}.
+\item A CIGAR of more than 65,535 operations is held in the record as a
+\verb{<l_seq>S<ref_len>N} placeholder with the real CIGAR in a \code{CG} tag.
+BamScaleR resolves it, as htslib does, so \code{cigar}, the \code{GAlignments}
+width and coverage are those of the real CIGAR. As in \code{scanBam()}, the
+\code{CG} tag itself is then not reported, since its contents have become the
+CIGAR.
 \item Region filtering via \code{param$which} is a sequential filter (the whole file
 is read; the BAM index is not used). As in \code{Rsamtools}, a record is kept
 when its alignment overlaps a range. Unlike \code{Rsamtools}, a record that
@@ -164,9 +181,18 @@ requirements into required-set and required-unset bit masks.
 \item Tag values are returned with their native BAM-derived type, matching
 \code{scanBam()}: integer-valued tags (\code{c}, \code{C}, \code{s}, \code{S}, \code{i}, \code{I}) become
 integer columns (or double when a value exceeds the R integer range),
-floating-point (\code{f}) tags become double columns, and \code{A}/\code{Z}/\code{H}/\code{B} tags
-become character columns. \code{B} tags are comma-separated character values.
-Absent tag values are \code{NA}.
+floating-point (\code{f}) tags become double columns, and \code{A}/\code{Z}/\code{B} tags
+become character columns. \code{B} tags are comma-separated character values,
+where \code{scanBam()} returns a list of vectors; the values are the same,
+except that \code{scanBam()} applies the wrong sign to the \code{c}, \code{S} and \code{I}
+element types, which BamScaleR reads as the format defines them.
+A tag of type \code{H} (a hexadecimal byte array, deprecated in the SAM
+specification) is reported as \code{NA}, because ompBAM offers no accessor for
+its bytes, where \code{scanBam()} returns its bytes; in \code{as = "scanBam"} output
+it is \code{NULL} unless some record of the batch carries the same tag with a
+readable type. Absent tag values are \code{NA}; in \code{as = "scanBam"} output a
+tag that no record of a batch carries is \code{NULL}, as \code{scanBam()} returns
+it.
 \item \code{seqqual_mode = "compact"} is optimized for throughput-oriented
 benchmarking and returns raw list-columns for \code{seq}/\code{qual}, not ordinary
 sequence or quality strings. In this representation, \code{seq} contains

@@ -4,8 +4,9 @@ using namespace Rcpp;
 // Required to print ompBAM logging to the R console.
 #define cout Rcpp::Rcout
 
-// [[Rcpp::depends(ompBAM)]]
-#include <ompBAM.hpp>
+// ompBAM, with corrected definitions for two functions of it that return wrong
+// results; ompbam_patch.hpp includes <ompBAM.hpp> and documents both defects.
+#include "ompbam_patch.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -16,6 +17,7 @@ using namespace Rcpp;
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -153,17 +155,43 @@ struct PackedStringColumn;
 inline void append_decoded_seq_encoded(PackedStringColumn& out, const uint8_t* packed_seq, const uint32_t n_bases);
 inline void append_encoded_qual_native(PackedStringColumn& out, const uint8_t* qual_ptr, const uint32_t n_bases);
 
+// Comma-separated values of a B array tag. Integer element types are written as
+// integers: routing them through double and the default stream precision loses
+// digits above a million, so a B:I element of 4000000000 came out as "4e+09".
+// The int8 and uint8 types are cast so that they are written as numbers and not
+// as characters.
 template <typename T>
 std::string join_numeric_vector(const std::vector<T>& x) {
   std::ostringstream oss;
   for (size_t i = 0; i < x.size(); ++i) {
     if (i > 0) oss << ',';
-    oss << static_cast<double>(x[i]);
+    if (std::is_integral<T>::value) {
+      if (std::is_signed<T>::value) {
+        oss << static_cast<long long>(x[i]);
+      } else {
+        oss << static_cast<unsigned long long>(x[i]);
+      }
+    } else {
+      oss << static_cast<double>(x[i]);
+    }
   }
   return oss.str();
 }
 
+// Defined below, with the CIGAR accessors: true when the record's CIGAR field
+// holds the long-CIGAR placeholder and the real CIGAR is in its CG tag.
+struct BsCigar;
+static inline BsCigar bs_cigar(pbam1_t& read);
+static bool bs_cigar_came_from_cg(pbam1_t& read);
+
 std::string extract_tag_as_string(pbam1_t& read, const std::string& tag) {
+  // htslib moves a long CIGAR out of the CG tag into the CIGAR field and then
+  // deletes the tag, so Rsamtools::scanBam() reports no CG value for such a
+  // record. Report none either, rather than the raw operation array.
+  if (tag.size() == 2U && tag[0] == 'C' && tag[1] == 'G' &&
+      bs_cigar_came_from_cg(read)) {
+    return TAG_NA_SENTINEL;
+  }
   const char type = read.Tag_Type(tag);
   switch (type) {
     case 'A': {
@@ -195,6 +223,14 @@ std::string extract_tag_as_string(pbam1_t& read, const std::string& tag) {
       if (!out.empty() && out.back() == '\0') out.pop_back();
       return out;
     }
+    case 'H':
+      // A hexadecimal byte array, deprecated in the SAM specification. ompBAM
+      // offers no accessor that returns its bytes -- p_tagVal() has no branch
+      // for the type -- so the value is reported as NA. src/ompbam_patch.hpp
+      // corrects the separate ompBAM defect that made one H tag void every
+      // other tag of the same record; the rest of a record's tags are
+      // therefore read normally. Documented in ?bam_read.
+      return TAG_NA_SENTINEL;
     case 'B': {
       const char subtype = read.Tag_Subtype(tag);
       switch (subtype) {
@@ -482,12 +518,17 @@ Rcpp::RObject xstringset_from_packed(const PackedStringColumn& col,
   const size_t total = col.bytes.size();
 
   if (n == 0) {
-    SEXP tag = PROTECT(Rf_allocVector(RAWSXP, 0));
+    // No records: scanBam returns an object whose shared pool holds no buffer
+    // at all, so build it from an empty list of tags rather than from one
+    // zero-length buffer, which would leave the pool holding an element and
+    // make the result differ from scanBam's by that slot alone.
+    SEXP tags = PROTECT(Rf_allocVector(VECSXP, 0));
     SEXP st = PROTECT(Rf_allocVector(INTSXP, 0));
     SEXP wd = PROTECT(Rf_allocVector(INTSXP, 0));
-    SEXP ans = PROTECT(bs_new_xrawlist_single(classname, element_type, tag, st, wd));
+    SEXP grp = PROTECT(Rf_allocVector(INTSXP, 0));
+    SEXP ans = PROTECT(bs_new_xrawlist(classname, element_type, tags, st, wd, grp));
     Rcpp::RObject result(ans);
-    UNPROTECT(4);
+    UNPROTECT(5);
     return result;
   }
 
@@ -781,23 +822,145 @@ IntegerVector factor_from_ids(
   return out;
 }
 
-// Build an R factor from strand codes (0 = "+", 1 = "-", 2 = "*"), matching the
-// strand factor levels used by Rsamtools::scanBam / GenomicAlignments.
+// Build an R factor from strand codes (0 = "+", 1 = "-", 2 = "*", 3 = NA),
+// matching the strand factor levels used by Rsamtools::scanBam /
+// GenomicAlignments. scanBam() reports NA, not "*", for an unmapped record.
 IntegerVector strand_factor_from_codes(const std::vector<int>& strand_codes) {
   const R_xlen_t n = static_cast<R_xlen_t>(strand_codes.size());
   IntegerVector out(n);
 
   for (R_xlen_t i = 0; i < n; ++i) {
     switch (strand_codes[static_cast<size_t>(i)]) {
-      case 1:  out[i] = 2; break;  // "-"
-      case 2:  out[i] = 3; break;  // "*"
-      default: out[i] = 1; break;  // "+"
+      case 1:  out[i] = 2; break;           // "-"
+      case 2:  out[i] = 3; break;           // "*"
+      case 3:  out[i] = NA_INTEGER; break;  // unmapped: NA, as scanBam reports
+      default: out[i] = 1; break;           // "+"
     }
   }
 
   out.attr("levels") = CharacterVector::create("+", "-", "*");
   out.attr("class") = "factor";
   return out;
+}
+
+// --- Long CIGARs: the CG tag -------------------------------------------------
+//
+// A BAM record holds its operation count in a 16-bit field, so a CIGAR of more
+// than 65,535 operations cannot be stored there. The format writes a
+// two-operation placeholder <l_seq>S<ref_len>N into the CIGAR field instead and
+// carries the real CIGAR in a CG tag of type B, subtype I (SAM specification
+// v1, section 4.2.2). Long-read alignments produce such records.
+//
+// htslib resolves the placeholder inside bam_read1(), so Rsamtools::scanBam()
+// and GenomicAlignments::readGAlignments() return the real CIGAR. ompBAM
+// 1.16.0 attempts the same in pbam1_t::cigar_size() but passes the packed
+// op_len<<4|op element to cigar_op_to_char(), which takes the 4-bit operation
+// code and returns '\0' for anything above 8; for an 80,000-operation read the
+// packed value is (80000 << 4) | 4, the test fails, and ompBAM returns the
+// placeholder itself -- two operations and the wrong reference span, with no
+// warning. bs_cigar() resolves the record here, so that the three places this
+// package reads a CIGAR (the cigar column, the `which` overlap span and
+// coverage) agree with the standard readers.
+//
+// The conditions match htslib's bam_tag2cigar(), so that a record htslib leaves
+// alone is left alone here too: the operation count is 2, the first operation
+// is a soft clip of l_seq bases, a CG tag of type B subtype I is present, and
+// its element count is at least 2 and below 2^29. A record whose CIGAR
+// genuinely begins with a soft clip of every base -- 100S50N on a 100-base
+// read -- therefore keeps its own CIGAR when it carries no CG tag.
+//
+// An ompBAM that resolves the tag itself reports an operation count above the
+// 16-bit field's range from cigar_size() and returns a pointer into the tag
+// from cigar(). bs_cigar() recognises that and passes it through, so this
+// package stays correct against a fixed ompBAM as well as a broken one.
+struct BsCigar {
+  const char* raw;  // packed operations, little-endian, possibly unaligned
+  uint32_t n;       // number of operations
+  bool from_cg;     // the real CIGAR was taken from the record's CG tag
+
+  // A record's CIGAR field begins at an offset set by the read-name length, and
+  // a CG tag's payload at one set by every tag before it, so neither is
+  // reliably 4-byte aligned. A memcpy of a constant size compiles to a single
+  // load and keeps the access defined.
+  inline uint32_t operator[](uint32_t k) const {
+    uint32_t v;
+    std::memcpy(&v, raw + static_cast<size_t>(k) * 4U, sizeof(v));
+    return v;
+  }
+};
+
+static inline BsCigar bs_cigar(pbam1_t& read) {
+  BsCigar out;
+  out.raw = NULL;
+  out.n = 0U;
+  out.from_cg = false;
+
+  const uint32_t declared = read.cigar_size();
+  const uint32_t* field = read.cigar();
+  if (field == NULL) return out;
+  out.raw = reinterpret_cast<const char*>(field);
+
+  // ompBAM resolved the tag itself: a count the CIGAR field cannot hold, and a
+  // pointer into the tag.
+  if (declared > 65535U) {
+    out.n = declared;
+    out.from_cg = true;
+    return out;
+  }
+
+  // Otherwise `field` is the record's own CIGAR field. Its count comes from the
+  // record, not from cigar_size(), which reports 0 for a placeholder-shaped
+  // record whose CG tag it did not find.
+  out.n = static_cast<uint32_t>(read.n_cigar_op());
+  if (out.n != 2U) return out;
+
+  const uint32_t op0 = out[0];
+  if ((op0 & 0xFU) != 4U) return out;          // first operation is not S
+  if ((op0 >> 4) != read.l_seq()) return out;  // ... or does not span the read
+  if (read.Tag_Type("CG") != 'B') return out;
+  if (read.Tag_Subtype("CG") != 'I') return out;
+  const uint32_t cg_n = read.Tag_Size("CG");
+  if (cg_n < 2U || cg_n >= (1U << 29)) return out;  // htslib's bounds
+  const char* cg = read.p_tagVal("CG");
+  if (cg == NULL) return out;
+
+  out.raw = cg;
+  out.n = cg_n;
+  out.from_cg = true;
+  return out;
+}
+
+static bool bs_cigar_came_from_cg(pbam1_t& read) {
+  return bs_cigar(read).from_cg;
+}
+
+// Query bases a record's CIGAR consumes: M, I, S, = and X. This, and not the
+// stored SEQ length, is what Rsamtools::scanBam() reports as `qwidth`; the two
+// differ for a record whose SEQ is "*", where the CIGAR still gives the query
+// length and l_seq is 0.
+static inline int bs_query_span(pbam1_t& read) {
+  static const uint32_t CONSUMES_QUERY =
+    (1U << 0) | (1U << 1) | (1U << 4) | (1U << 7) | (1U << 8);
+  const BsCigar cig = bs_cigar(read);
+  if (cig.raw == NULL) return 0;
+  int64_t span = 0;
+  for (uint32_t k = 0; k < cig.n; ++k) {
+    const uint32_t e = cig[k];
+    const uint32_t op = e & 0xFU;
+    if (op <= 8U && ((CONSUMES_QUERY >> op) & 1U) != 0U) {
+      span += static_cast<int64_t>(e >> 4);
+    }
+  }
+  return span > INT_MAX ? NA_INTEGER : static_cast<int>(span);
+}
+
+// Replace the flagged elements of a character vector with NA.
+static inline void bs_set_na_at(SEXP v, const std::vector<int>& na_flags) {
+  const R_xlen_t n = Rf_xlength(v);
+  const R_xlen_t m = static_cast<R_xlen_t>(na_flags.size());
+  for (R_xlen_t i = 0; i < n && i < m; ++i) {
+    if (na_flags[static_cast<size_t>(i)] != 0) SET_STRING_ELT(v, i, NA_STRING);
+  }
 }
 
 // Format a read's CIGAR into `dest` by walking the raw packed ops directly.
@@ -821,12 +984,13 @@ static inline bool ga_format_cigar(pbam1_t& read, std::string& dest, int64_t& re
   dest.clear();
   ref_span = 0;
   bool standard = true;
-  const uint32_t nop = read.cigar_size();
-  const uint32_t* cig = read.cigar();
-  if (cig == NULL) return standard;
+  const BsCigar cig = bs_cigar(read);
+  const uint32_t nop = cig.n;
+  if (cig.raw == NULL) return standard;
   for (uint32_t k = 0; k < nop; ++k) {
-    uint32_t v = cig[k] >> 4;
-    const uint32_t op = cig[k] & 0xFU;
+    const uint32_t e = cig[k];
+    uint32_t v = e >> 4;
+    const uint32_t op = e & 0xFU;
     if (v == 0U || op > 8U) {
       standard = false;
     } else if (((GA_CONSUMES_REF >> op) & 1U) != 0U) {
@@ -897,14 +1061,15 @@ IntervalMap build_interval_map(
 int64_t overlap_span(pbam1_t& read) {
   static const uint32_t CONSUMES_REF =
     (1U << 0) | (1U << 2) | (1U << 3) | (1U << 7) | (1U << 8);
-  const uint32_t nop = read.cigar_size();
-  const uint32_t* cig = read.cigar();
+  const BsCigar cig = bs_cigar(read);
+  const uint32_t nop = cig.n;
   int64_t span = 0;
-  if (cig != NULL) {
+  if (cig.raw != NULL) {
     for (uint32_t k = 0; k < nop; ++k) {
-      const uint32_t op = cig[k] & 0xFU;
+      const uint32_t e = cig[k];
+      const uint32_t op = e & 0xFU;
       if (op <= 8U && ((CONSUMES_REF >> op) & 1U) != 0U) {
-        span += static_cast<int64_t>(cig[k] >> 4);
+        span += static_cast<int64_t>(e >> 4);
       }
     }
   }
@@ -1150,12 +1315,19 @@ List read_bam_cpp(
   std::vector<int> qwidth_out;
   std::vector<int> mapq_out;
   PackedStringColumn cigar_out;
+  std::vector<int> cigar_na_out;   // 1 where scanBam() reports NA for the CIGAR
   std::vector<int> mrnm_out;
   std::vector<int> mpos_out;
   std::vector<int> isize_out;
   PackedStringColumn seq_out;
   PackedStringColumn qual_out;
   std::vector< std::vector<uint8_t> > seq_raw_out;
+  // Stored read length (l_seq) per record, for compact `seq` only. The packed
+  // nibble array holds ceil(l_seq/2) bytes, so its length cannot tell an odd
+  // l_seq from the next even one; and `qwidth` is the CIGAR's query span, which
+  // differs from l_seq for an unmapped record (NA) or one whose SEQ is "*".
+  // Without this the compact bytes cannot be decoded back to bases.
+  std::vector<int> seq_width_out;
   std::vector< std::vector<uint8_t> > qual_raw_out;
   std::vector<std::string> which_label_out;
   std::vector<TagColumn> tag_out(tag_names.size());
@@ -1170,12 +1342,14 @@ List read_bam_cpp(
     std::vector<int> qwidth;
     std::vector<int> mapq;
     PackedStringColumn cigar;
+    std::vector<int> cigar_na;
     std::vector<int> mrnm;
     std::vector<int> mpos;
     std::vector<int> isize;
     PackedStringColumn seq;
     PackedStringColumn qual;
     std::vector< std::vector<uint8_t> > seq_raw;
+    std::vector<int> seq_width;
     std::vector< std::vector<uint8_t> > qual_raw;
     std::vector<std::string> which_label;
     std::vector<TagColumn> tag;
@@ -1197,13 +1371,14 @@ List read_bam_cpp(
     if (need_strand) local.strand.reserve(hint);
     if (need_qwidth) local.qwidth.reserve(hint);
     if (need_mapq) local.mapq.reserve(hint);
-    if (need_cigar) local.cigar.reserve(hint, 0U);
+    if (need_cigar) { local.cigar.reserve(hint, 0U); local.cigar_na.reserve(hint); }
     if (need_mrnm) local.mrnm.reserve(hint);
     if (need_mpos) local.mpos.reserve(hint);
     if (need_isize) local.isize.reserve(hint);
     if (need_seq) {
       if (need_seq_compact) {
         local.seq_raw.reserve(hint);
+        local.seq_width.reserve(hint);
       } else {
         local.seq.reserve(hint, 0U);
       }
@@ -1239,12 +1414,14 @@ List read_bam_cpp(
       local.qwidth.clear();
       local.mapq.clear();
       local.cigar.clear();
+      local.cigar_na.clear();
       local.mrnm.clear();
       local.mpos.clear();
       local.isize.clear();
       local.seq.clear();
       local.qual.clear();
       local.seq_raw.clear();
+      local.seq_width.clear();
       local.qual_raw.clear();
       local.which_label.clear();
       for (size_t j = 0; j < local.tag.size(); ++j) {
@@ -1315,14 +1492,18 @@ List read_bam_cpp(
           local.flag.push_back(static_cast<int>(flag));
         }
         if (need_rname) {
-          local.rname.push_back(this_ref_id);
+          // scanBam() reports the stored reference whenever the record has one,
+          // whether or not the record is mapped; only an unset reference is NA.
+          local.rname.push_back(
+            (ref_id >= 0 && ref_id < chrom_count) ? static_cast<int>(ref_id) : -1
+          );
         }
         if (need_pos) {
           local.pos.push_back(this_pos);
         }
         if (need_strand) {
           if (unmapped) {
-            local.strand.push_back(2);
+            local.strand.push_back(3);  // NA, as scanBam reports
           } else if ((flag & 0x10U) != 0U) {
             local.strand.push_back(1);
           } else {
@@ -1330,10 +1511,12 @@ List read_bam_cpp(
           }
         }
         if (need_qwidth) {
-          local.qwidth.push_back(static_cast<int>(read_len));
+          // From the CIGAR, as scanBam reports it, and NA when unmapped. The
+          // stored SEQ length differs for a record whose SEQ is "*".
+          local.qwidth.push_back(unmapped ? NA_INTEGER : bs_query_span(read));
         }
         if (need_mapq) {
-          local.mapq.push_back(this_mapq);
+          local.mapq.push_back(unmapped ? NA_INTEGER : this_mapq);
         }
         if (need_cigar) {
           // Generic path: objects built from these columns go through the
@@ -1341,6 +1524,7 @@ List read_bam_cpp(
           int64_t unused_span = 0;
           (void)ga_format_cigar(read, cigar_scratch, unused_span);
           local.cigar.append(cigar_scratch);
+          local.cigar_na.push_back(unmapped ? 1 : 0);
         }
         if (need_mrnm) {
           const int32_t next_ref_id = read.next_refID();
@@ -1349,15 +1533,19 @@ List read_bam_cpp(
           );
         }
         if (need_mpos) {
+          // scanBam() reports NA when the mate is unmapped (flag 0x8).
           const int32_t next_pos = read.next_pos();
-          if (next_pos >= 0 && next_pos < INT_MAX) {
+          if ((flag & 0x8U) == 0U && next_pos >= 0 && next_pos < INT_MAX) {
             local.mpos.push_back(static_cast<int>(next_pos) + 1);
           } else {
             local.mpos.push_back(NA_INTEGER);
           }
         }
         if (need_isize) {
-          local.isize.push_back(static_cast<int>(read.tlen()));
+          // scanBam() reports NA when the record or its mate is unmapped.
+          local.isize.push_back(
+            (flag & 0xCU) != 0U ? NA_INTEGER : static_cast<int>(read.tlen())
+          );
         }
         if (need_seq) {
           if (need_seq_compact) {
@@ -1367,6 +1555,10 @@ List read_bam_cpp(
             if (seq_ptr != NULL && n_bytes > 0U) {
               local.seq_raw.back().assign(seq_ptr, seq_ptr + n_bytes);
             }
+            // The width the bytes encode, which `qwidth` no longer gives.
+            local.seq_width.push_back(
+              (seq_ptr != NULL) ? static_cast<int>(read_len) : 0
+            );
           } else {
             append_decoded_seq_encoded(local.seq, read.seq(), read_len);
           }
@@ -1425,6 +1617,7 @@ List read_bam_cpp(
           batch_cigar_bytes += chunk_data[tid].cigar.bytes_size();
         }
         cigar_out.reserve(target, cigar_out.bytes_size() + batch_cigar_bytes);
+        bs_grow_reserve(cigar_na_out, target);
       }
       if (need_mrnm) bs_grow_reserve(mrnm_out, target);
       if (need_mpos) bs_grow_reserve(mpos_out, target);
@@ -1432,6 +1625,7 @@ List read_bam_cpp(
       if (need_seq) {
         if (need_seq_compact) {
           bs_grow_reserve(seq_raw_out, target);
+          bs_grow_reserve(seq_width_out, target);
         } else {
           size_t batch_seq_bytes = 0U;
           for (unsigned int tid = 0; tid < threads; ++tid) {
@@ -1492,6 +1686,8 @@ List read_bam_cpp(
       }
       if (need_cigar) {
         cigar_out.append_from(local.cigar);
+        cigar_na_out.insert(cigar_na_out.end(),
+                            local.cigar_na.begin(), local.cigar_na.end());
       }
       if (need_mrnm) {
         mrnm_out.insert(
@@ -1512,6 +1708,9 @@ List read_bam_cpp(
             seq_raw_out.end(),
             std::make_move_iterator(local.seq_raw.begin()),
             std::make_move_iterator(local.seq_raw.end())
+          );
+          seq_width_out.insert(
+            seq_width_out.end(), local.seq_width.begin(), local.seq_width.end()
           );
         } else {
           seq_out.append_from(local.seq);
@@ -1553,14 +1752,23 @@ List read_bam_cpp(
   if (need_strand) out["strand"] = strand_factor_from_codes(strand_out);
   if (need_qwidth) out["qwidth"] = wrap(qwidth_out);
   if (need_mapq) out["mapq"] = wrap(mapq_out);
-  if (need_cigar) out["cigar"] = packed_strings_to_character(cigar_out);
+  if (need_cigar) {
+    CharacterVector cigar_col = packed_strings_to_character(cigar_out);
+    bs_set_na_at(cigar_col, cigar_na_out);  // scanBam reports NA when unmapped
+    out["cigar"] = cigar_col;
+  }
   if (need_mrnm) out["mrnm"] = factor_from_ids(mrnm_out, chr_names);
   if (need_mpos) out["mpos"] = wrap(mpos_out);
   if (need_isize) out["isize"] = wrap(isize_out);
 
   if (need_seq) {
     if (need_seq_compact) {
-      out["seq"] = raw_list_from_bytes(seq_raw_out);
+      // Carry the stored read length with the bytes, as an attribute rather
+      // than a column, so the output's columns are the requested fields only.
+      SEXP seq_list = PROTECT(raw_list_from_bytes(seq_raw_out));
+      Rf_setAttrib(seq_list, Rf_install("stored_width"), wrap(seq_width_out));
+      out["seq"] = seq_list;
+      UNPROTECT(1);
     } else {
       out["seq"] = xstringset_from_packed(seq_out, "DNAStringSet", "DNAString");
     }
@@ -1791,7 +1999,9 @@ List galignments_cpp(
           );
         }
         if (need_flag) local.flag.push_back(static_cast<int>(flag));
-        if (need_qwidth) local.qwidth.push_back(static_cast<int>(read.l_seq()));
+        // From the CIGAR, as scanBam reports it; the stored SEQ length differs
+        // for a record whose SEQ is "*". Unmapped records are excluded above.
+        if (need_qwidth) local.qwidth.push_back(bs_query_span(read));
         if (need_mapq) local.mapq.push_back(this_mapq);
         if (need_mrnm) {
           const int32_t next_ref_id = read.next_refID();
@@ -1800,11 +2010,23 @@ List galignments_cpp(
           );
         }
         if (need_mpos) {
+          // As in read_bam_cpp: NA when the mate is unmapped (flag 0x8), which
+          // is what scanBam() and readGAlignments() report. The two paths must
+          // agree, since either may serve the same request.
           const int32_t next_pos = read.next_pos();
-          local.mpos.push_back(next_pos >= 0 && next_pos < INT_MAX ?
-                               static_cast<int>(next_pos) + 1 : NA_INTEGER);
+          if ((flag & 0x8U) == 0U && next_pos >= 0 && next_pos < INT_MAX) {
+            local.mpos.push_back(static_cast<int>(next_pos) + 1);
+          } else {
+            local.mpos.push_back(NA_INTEGER);
+          }
         }
-        if (need_isize) local.isize.push_back(static_cast<int>(read.tlen()));
+        if (need_isize) {
+          // NA when the record or its mate is unmapped; 0x4 is excluded above,
+          // so only 0x8 can be set here, but the test matches read_bam_cpp.
+          local.isize.push_back(
+            (flag & 0xCU) != 0U ? NA_INTEGER : static_cast<int>(read.tlen())
+          );
+        }
       }
     }
     const prof_clk::time_point p2 = prof_clk::now();
@@ -2334,9 +2556,9 @@ static int bamscale_coverage_runs(
         std::vector<uint32_t>& vs = ls[static_cast<size_t>(ref_id)];
         std::vector<uint32_t>& ve = le[static_cast<size_t>(ref_id)];
         long ref0 = static_cast<long>(read.pos());         // 0-based POS
-        const uint32_t nop = read.cigar_size();
-        const uint32_t* cig = read.cigar();
-        if (cig == NULL) continue;
+        const BsCigar cig = bs_cigar(read);
+        const uint32_t nop = cig.n;
+        if (cig.raw == NULL) continue;
         for (uint32_t i = 0; i < nop; ++i) {
           const uint32_t val = cig[i];
           const uint32_t op = val & 0xFU;

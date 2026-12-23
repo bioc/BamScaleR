@@ -19,8 +19,10 @@ containing compact BamScaleR \code{seq} and/or \code{qual} columns.}
 
 \item{qual_col}{Name of the compact quality column.}
 
-\item{qwidth_col}{Name of the read-width column used to decode compact
-sequence bytes.}
+\item{qwidth_col}{Name of a column holding the number of bases stored in
+each record, used to decode compact sequence bytes only when the compact
+\code{seq} column has no \code{stored_width} attribute. \code{bam_read()} attaches that
+attribute, so this is for columns assembled some other way.}
 }
 \value{
 \code{x} with compact \code{seq} and/or \code{qual} columns replaced by decoded

@@ -64,9 +64,12 @@
 #'   extraction. In compact mode, `seq` is returned as one `raw` vector per read
 #'   containing BAM-native packed sequence bytes (two bases per byte), and
 #'   `qual` is returned as one `raw` vector per read containing per-base Phred
-#'   bytes. These are not plain character strings. `qwidth` is needed to decode
-#'   compact `seq` back to base letters, and `qual` values of `255` correspond to
-#'   missing quality values. This mode is currently supported for
+#'   bytes. These are not plain character strings, and `qual` values of `255`
+#'   correspond to missing quality values. The compact `seq` column carries the
+#'   number of bases stored in each record as its `stored_width` attribute,
+#'   which `decode_compact_seq()` and `decode_seqqual_compact()` use to decode
+#'   the bytes back to base letters; the `qwidth` field is not that number, as
+#'   it is the query span of the CIGAR. This mode is currently supported for
 #'   `as = "data.frame"` or `as = "DataFrame"`.
 #' @param threads Requested number of OpenMP threads used for
 #'   reading/decompression. May be capped when `auto_threads = TRUE`. Values
@@ -133,8 +136,22 @@
 #' Compatibility notes:
 #' - `rname`, `mrnm`, and `strand` are returned as `factor` columns, matching
 #'   `Rsamtools::scanBam()`. `rname`/`mrnm` levels are the BAM header reference
-#'   names; unmapped or unset references are `NA` (not `"*"`). `strand` has
-#'   levels `c("+", "-", "*")`.
+#'   names, and are `NA` when the record stores no reference (not `"*"`); a
+#'   record that is itself unmapped still reports the reference it is stored
+#'   on, as `scanBam()` does. `strand` has levels `c("+", "-", "*")`.
+#' - The fields `scanBam()` reports as `NA` for an incompletely mapped record
+#'   are `NA` here too: `strand`, `pos`, `qwidth`, `mapq` and `cigar` when the
+#'   record is unmapped; `mpos` when its mate is unmapped; and `isize` when
+#'   either is unmapped.
+#' - `qwidth` is the number of query bases the CIGAR accounts for, as in
+#'   `scanBam()`, which is not the stored read length for a record whose `SEQ`
+#'   is `"*"`.
+#' - A CIGAR of more than 65,535 operations is held in the record as a
+#'   `<l_seq>S<ref_len>N` placeholder with the real CIGAR in a `CG` tag.
+#'   BamScaleR resolves it, as htslib does, so `cigar`, the `GAlignments`
+#'   width and coverage are those of the real CIGAR. As in `scanBam()`, the
+#'   `CG` tag itself is then not reported, since its contents have become the
+#'   CIGAR.
 #' - Region filtering via `param$which` is a sequential filter (the whole file
 #'   is read; the BAM index is not used). As in `Rsamtools`, a record is kept
 #'   when its alignment overlaps a range. Unlike `Rsamtools`, a record that
@@ -151,9 +168,18 @@
 #' - Tag values are returned with their native BAM-derived type, matching
 #'   `scanBam()`: integer-valued tags (`c`, `C`, `s`, `S`, `i`, `I`) become
 #'   integer columns (or double when a value exceeds the R integer range),
-#'   floating-point (`f`) tags become double columns, and `A`/`Z`/`H`/`B` tags
-#'   become character columns. `B` tags are comma-separated character values.
-#'   Absent tag values are `NA`.
+#'   floating-point (`f`) tags become double columns, and `A`/`Z`/`B` tags
+#'   become character columns. `B` tags are comma-separated character values,
+#'   where `scanBam()` returns a list of vectors; the values are the same,
+#'   except that `scanBam()` applies the wrong sign to the `c`, `S` and `I`
+#'   element types, which BamScaleR reads as the format defines them.
+#'   A tag of type `H` (a hexadecimal byte array, deprecated in the SAM
+#'   specification) is reported as `NA`, because ompBAM offers no accessor for
+#'   its bytes, where `scanBam()` returns its bytes; in `as = "scanBam"` output
+#'   it is `NULL` unless some record of the batch carries the same tag with a
+#'   readable type. Absent tag values are `NA`; in `as = "scanBam"` output a
+#'   tag that no record of a batch carries is `NULL`, as `scanBam()` returns
+#'   it.
 #' - `seqqual_mode = "compact"` is optimized for throughput-oriented
 #'   benchmarking and returns raw list-columns for `seq`/`qual`, not ordinary
 #'   sequence or quality strings. In this representation, `seq` contains
@@ -883,10 +909,17 @@ bam_coverage_bigwig <- function(
 #'
 #' @param seq A list (or list-column) of `raw` vectors produced by compact
 #'   BamScaleR sequence extraction.
-#' @param qwidth Integer vector of read widths. This is required because compact
-#'   sequence bytes use BAM's 4-bit packed encoding (two bases per byte).
+#' @param qwidth Integer vector giving the number of bases stored in each
+#'   record. This is needed because compact sequence bytes use BAM's 4-bit
+#'   packed encoding (two bases per byte), so the number of bytes leaves the
+#'   width of an odd-length read ambiguous. It defaults to `seq`'s
+#'   `stored_width` attribute, which `bam_read()` attaches to the compact
+#'   column. Note that the `qwidth` *field* of `bam_read()` is the query span
+#'   of the CIGAR, which is not the stored number of bases for an unmapped
+#'   record (`NA`) or for one whose `SEQ` is `"*"`.
 #'
-#' @return A character vector containing decoded sequence strings.
+#' @return A character vector containing decoded sequence strings. An entry
+#'   whose width is `NA` decodes to `NA`.
 #'
 #' @seealso [decode_compact_qual()], [decode_seqqual_compact()], [bam_read()]
 #'
@@ -896,9 +929,16 @@ bam_coverage_bigwig <- function(
 #'   qwidth = 4L
 #' )
 #' @export
-decode_compact_seq <- function(seq, qwidth) {
+decode_compact_seq <- function(seq, qwidth = attr(seq, "stored_width")) {
     if (!is.list(seq)) {
         stop("`seq` must be a list of raw vectors from compact BamScaleR output", call. = FALSE)
+    }
+    if (is.null(qwidth)) {
+        stop(
+            "`seq` carries no `stored_width` attribute, so `qwidth` must be given: ",
+            "it is the number of bases stored in each record",
+            call. = FALSE
+        )
     }
     qwidth <- as.integer(qwidth)
     if (length(seq) != length(qwidth)) {
@@ -943,8 +983,10 @@ decode_compact_qual <- function(qual) {
 #'   containing compact BamScaleR `seq` and/or `qual` columns.
 #' @param seq_col Name of the compact sequence column.
 #' @param qual_col Name of the compact quality column.
-#' @param qwidth_col Name of the read-width column used to decode compact
-#'   sequence bytes.
+#' @param qwidth_col Name of a column holding the number of bases stored in
+#'   each record, used to decode compact sequence bytes only when the compact
+#'   `seq` column has no `stored_width` attribute. `bam_read()` attaches that
+#'   attribute, so this is for columns assembled some other way.
 #'
 #' @return `x` with compact `seq` and/or `qual` columns replaced by decoded
 #'   character vectors. The input class is preserved.
@@ -972,10 +1014,22 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
     out <- x
 
     if (has_seq) {
-        if (!(qwidth_col %in% names(x))) {
-            stop("Compact `seq` decoding requires a `qwidth` column", call. = FALSE)
+        # `bam_read()` attaches the stored read length to the compact column.
+        # Fall back to `qwidth_col` for a column built some other way, though
+        # `qwidth` is the CIGAR's query span and so is not the stored length of
+        # an unmapped record or one whose SEQ is "*".
+        stored_width <- attr(x[[seq_col]], "stored_width")
+        if (is.null(stored_width)) {
+            if (!(qwidth_col %in% names(x))) {
+                stop(
+                    "Compact `seq` decoding requires a `stored_width` attribute ",
+                    "or a `qwidth` column",
+                    call. = FALSE
+                )
+            }
+            stored_width <- x[[qwidth_col]]
         }
-        out[[seq_col]] <- decode_compact_seq(x[[seq_col]], x[[qwidth_col]])
+        out[[seq_col]] <- decode_compact_seq(x[[seq_col]], stored_width)
     }
 
     if (has_qual) {
@@ -1654,11 +1708,15 @@ decode_seqqual_compact <- function(x, seq_col = "seq", qual_col = "qual", qwidth
         if (length(tags) > 0L) {
             tag_list <- stats::setNames(vector("list", length(tags)), tags)
             for (tg in tags) {
-                if (tg %in% names(df)) {
-                    tag_list[[tg]] <- df[[tg]][idx]
+                values <- if (tg %in% names(df)) {
+                    df[[tg]][idx]
                 } else {
-                    tag_list[[tg]] <- rep(NA_character_, length(idx))
+                    rep(NA_character_, length(idx))
                 }
+                # Rsamtools::scanBam() returns NULL, not a column of NA, for a
+                # tag that none of the batch's records carries.
+                if (all(is.na(values))) values <- NULL
+                tag_list[tg] <- list(values)
             }
             rec$tag <- tag_list
         }

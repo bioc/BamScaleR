@@ -1,3 +1,124 @@
+# BamScaleR 0.99.7
+
+## Bug fixes
+
+Three defects in ompBAM 1.16.0 made a BamScaleR result differ from
+`Rsamtools::scanBam()` and `GenomicAlignments::readGAlignments()`, in each case
+without an error or a warning. All three are corrected in
+`src/ompbam_patch.hpp`, which supplies corrected definitions for the affected
+ompBAM functions, and in `bs_cigar()` in `src/bamscale.cpp`. Each is documented
+at the point of the fix, and `tests/testthat/test-correctness-vs-standard.R`
+has a named regression test for each.
+
+* A BAM whose alignment records all fit in the decompression budget of the
+  header read -- about 64 kB uncompressed, so a file of a few hundred short
+  reads or fewer -- returned **no records at all**. `pbam_in::fillReads()`
+  reported end of file whenever nothing further could be decompressed, which
+  discarded the records an earlier call had already decompressed into the
+  buffer. Every reader in the package was affected, for every small BAM,
+  whichever tool wrote it.
+* A CIGAR of more than 65,535 operations came back as the
+  `<l_seq>S<ref_len>N` placeholder the format stores in its place, two
+  operations long and with the wrong reference span, rather than the real CIGAR
+  from the record's `CG` tag. `pbam1_t::cigar_size()` passed the packed
+  `op_len<<4|op` element to a function that takes the 4-bit operation code, so
+  it never recognised the placeholder. This affected `cigar`, the `GAlignments`
+  width and `njunc`, coverage, and `which` overlap, for every record with a
+  long CIGAR -- the records long-read alignment produces. As htslib does, the
+  `CG` tag is no longer reported once its contents have become the CIGAR. A
+  CIGAR that merely has the placeholder's shape and no `CG` tag, such as
+  `100S50N` on a 100-base read, is left as it stands.
+* One tag of type `H` (a hexadecimal byte array, deprecated in the SAM
+  specification but still legal) made **every tag after it in the same record**
+  report as absent -- every other tag of the record when the `H` tag came
+  first. `pbam1_t::build_tag_index()` abandoned the walk on reaching a type it
+  did not handle, having written a message to the console. The remaining tags
+  of such a record are now read normally and the message is gone. The `H` tag's
+  own value is reported as `NA`, as ompBAM offers no accessor for its bytes;
+  this is now documented in `?bam_read` rather than claimed to be a character
+  column.
+
+Five further places where the output differed from `Rsamtools::scanBam()` are
+corrected:
+
+* `rname` reported `NA` for any unmapped record. `scanBam()` reports the
+  reference a record is stored on whether or not the record is mapped, and
+  reports `NA` only when the record stores no reference; an unmapped record
+  placed with its mate therefore has a reference name. `mrnm` behaved
+  correctly already.
+* `strand`, `qwidth`, `mapq` and `cigar` carried values for unmapped records,
+  where `scanBam()` reports `NA`; `mpos` carried a value when the mate was
+  unmapped, and `isize` when either the record or its mate was unmapped. All
+  now report `NA` in those cases, in every output mode, the `GAlignments`
+  metadata columns included. `strand` gains `NA` as a value; its levels are
+  unchanged.
+* `qwidth` was the stored read length. `scanBam()` reports the number of query
+  bases the CIGAR accounts for, which differs for a record whose `SEQ` is
+  `"*"`. This affects the `qwidth` column and the `GAlignments` metadata
+  column of that name. Because `qwidth` is therefore no longer the number of
+  bases a record stores, and that is what compact `seq` needs in order to be
+  decoded, `bam_read(seqqual_mode = "compact")` now carries the stored read
+  length on the `seq` column as its `stored_width` attribute, and
+  `decode_compact_seq()` and `decode_seqqual_compact()` take it from there.
+  Decoding a compact `seq` through the `qwidth` column alone would return `NA`
+  for an unmapped record and fail for a record whose `SEQ` is `"*"`.
+* `seq` and `qual` for a result with no records held a shared pool with one
+  zero-length buffer, where `scanBam()`'s holds none, so an empty result was
+  not `identical()` to `scanBam()`'s.
+* In `as = "scanBam"` output, a tag that no record of a batch carries is now
+  `NULL`, as `scanBam()` returns it, rather than a column of `NA`.
+
+One defect of this package's own, found by the same tests:
+
+* A `B` array tag with 32-bit integer elements (`B:i` or `B:I`) was formatted
+  through `double` at the default stream precision, so an element needing more
+  than six significant digits was written in exponential notation -- an
+  unsigned element of `4000000000` as `4e+09`. Integer element types are now
+  written as integers.
+
+## Testing
+
+* New `tests/testthat/test-correctness-vs-standard.R`, with
+  `tests/testthat/helper-corpus.R`: 23 tests and about 4,700 assertions, each
+  comparing a BamScaleR result with `Rsamtools` or `GenomicAlignments` on the
+  same file with the same settings, using `identical()`. Almost nothing is
+  asserted against a value written into the test, so a wrong answer fails
+  whether or not it was anticipated -- which is what the three defects above
+  required, since each was a silent wrong answer that the expectation-based
+  tests could not see.
+* The corpus is 22 BAM files. Twenty are written from SAM text with
+  `Rsamtools::asBam()`, so the suite needs no external program: an empty BAM, a
+  one-record BAM, records either side of the BGZF block boundary, CIGARs above
+  the 16-bit operation field, every CIGAR operation code, unmapped records,
+  records without `SEQ`, the `MAPQ` edge cases including 0, 254 and 255, the
+  flag combinations, pairs of every kind, alignments at and past a sequence's
+  end, several sequences with one of them empty, every tag type, read names at
+  the format's limit, junctions, repeated positions, and records drawn at
+  random from a fixed seed. The other two are the example BAMs shipped by
+  ompBAM and Rsamtools, as full-size real data.
+* Covered for every file in the corpus: all 13 `scanBam` fields, the
+  `DataFrame`, `data.frame` and `scanBam` output modes, the flag and
+  mapping-quality filters, `GAlignments` with and without metadata columns and
+  with `use.names`, the `GAlignments` fast and validating paths against each
+  other, `GAlignmentPairs`, the compact `seq` and `qual` round-trip,
+  `bam_coverage`, `bam_count`, `fragment_sizes`, `mapq_dist`, and invariance of
+  the `bam_read` fields to the number of threads.
+* Covered for the files that bear on them: tags of every type, `which` ranges
+  both single and several, and a named regression for each defect above.
+
+## Documentation
+
+* `?bam_read` states the `NA` conventions for incompletely mapped records, how
+  `qwidth` is derived, the handling of CIGARs above 65,535 operations and of
+  the `CG` tag, that `H` tags are reported as `NA`, that an absent tag is
+  `NULL` in `scanBam` output mode, and that `Rsamtools` applies the wrong sign
+  to the `c`, `S` and `I` element types of `B` array tags, which BamScaleR
+  reads as the format defines them.
+* `?decode_compact_seq` and `?decode_seqqual_compact` state that the width they
+  need is the number of bases a record stores, that it is taken from the
+  compact column's `stored_width` attribute, and that it is not the `qwidth`
+  field.
+
 # BamScaleR 0.99.6
 
 ## Build
